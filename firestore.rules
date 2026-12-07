@@ -1,0 +1,143 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global Hardened Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidRestaurantMenu(data) {
+      return data.keys().hasAll([
+          'restaurantName',
+          'address',
+          'cuisine',
+          'overview',
+          'dishes',
+          'expiresAtMs',
+          'createdBy',
+          'updatedBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'restaurantName',
+          'address',
+          'cuisine',
+          'overview',
+          'placeId',
+          'mapsUrl',
+          'dishes',
+          'expiresAtMs',
+          'createdBy',
+          'updatedBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.restaurantName is string && data.restaurantName.size() >= 1 && data.restaurantName.size() <= 160 &&
+        data.address is string && data.address.size() >= 1 && data.address.size() <= 240 &&
+        data.cuisine is string && data.cuisine.size() >= 1 && data.cuisine.size() <= 80 &&
+        data.overview is string && data.overview.size() >= 1 && data.overview.size() <= 600 &&
+        isValidOptionalString(data, 'placeId', 160) &&
+        isValidOptionalString(data, 'mapsUrl', 500) &&
+        data.dishes is list && data.dishes.size() >= 1 && data.dishes.size() <= 25 &&
+        data.dishes[0] is map &&
+        data.expiresAtMs is int && data.expiresAtMs > 0 &&
+        isValidId(data.createdBy) &&
+        isValidId(data.updatedBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isWithinCacheTtl(data) {
+      // Strictly cap TTL at 21 days (1814400000 ms) from server write time
+      return data.expiresAtMs > request.time.toMillis() &&
+        data.expiresAtMs <= request.time.toMillis() + 1814400000;
+    }
+
+    function isOwnerRefreshAction() {
+      return existing().createdBy == request.auth.uid;
+    }
+
+    function isExpiredMenuRefreshAction() {
+      return existing().expiresAtMs <= request.time.toMillis();
+    }
+
+    // Shared Ingredient-Tagged Restaurant Menu Cache (Non-PII, Single-Doc Get Only, Anonymous Auth Supported)
+    match /restaurantMenus/{menuId} {
+      allow get: if isValidId(menuId);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        isValidId(menuId) &&
+        isValidRestaurantMenu(incoming()) &&
+        isWithinCacheTtl(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidId(menuId) &&
+        isValidRestaurantMenu(incoming()) &&
+        isWithinCacheTtl(incoming()) &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        (
+          (isOwnerRefreshAction() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'restaurantName',
+              'address',
+              'cuisine',
+              'overview',
+              'placeId',
+              'mapsUrl',
+              'dishes',
+              'expiresAtMs',
+              'updatedBy',
+              'updatedAt'
+            ])) ||
+          (isExpiredMenuRefreshAction() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'restaurantName',
+              'address',
+              'cuisine',
+              'overview',
+              'placeId',
+              'mapsUrl',
+              'dishes',
+              'expiresAtMs',
+              'updatedBy',
+              'updatedAt'
+            ]))
+        );
+
+      allow delete: if isSignedIn() &&
+        isValidId(menuId) &&
+        existing().createdBy == request.auth.uid;
+    }
+  }
+}

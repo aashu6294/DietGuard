@@ -1,0 +1,97 @@
+{
+  "entities": {
+    "RestaurantMenuCache": {
+      "title": "RestaurantMenuCache",
+      "description": "Shared ingredient-tagged restaurant menu cache (21-day TTL) used to filter dishes across all diets and allergens without repeat AI calls.",
+      "type": "object",
+      "properties": {
+        "restaurantName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Official restaurant name."
+        },
+        "address": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Street address or city area label."
+        },
+        "cuisine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Primary cuisine style."
+        },
+        "overview": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600,
+          "description": "Concise kitchen dietary overview."
+        },
+        "placeId": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Optional Google Maps Place ID for exact branch matching."
+        },
+        "mapsUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional verified Google Maps URL for the restaurant."
+        },
+        "dishes": {
+          "type": "array",
+          "description": "Bounded list (1 to 25) of ingredient-tagged menu dishes."
+        },
+        "expiresAtMs": {
+          "type": "integer",
+          "description": "Cache expiration timestamp in epoch milliseconds (max 21 days from write time)."
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the verified user who initially cached this menu."
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the verified user who last refreshed this menu."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the menu cache entry was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the menu cache entry was last updated."
+        }
+      },
+      "required": [
+        "restaurantName",
+        "address",
+        "cuisine",
+        "overview",
+        "dishes",
+        "expiresAtMs",
+        "createdBy",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/restaurantMenus/{menuId}": {
+      "schema": {
+        "$ref": "#/entities/RestaurantMenuCache"
+      },
+      "description": "Shared ingredient-tagged restaurant menus keyed by deterministic normalized menuId (placeId or restaurant-city slug)."
+    }
+  }
+}

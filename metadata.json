@@ -1,0 +1,6 @@
+{
+  "name": "Satvik & Safe Dine",
+  "description": "Find Lacto-Vegetarian, Swaminarayan, Jain, and allergen-safe restaurant dishes using live Google Maps and Google Search grounding, with menu breakdowns and a pre-order kitchen safety card.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
