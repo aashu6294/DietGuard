@@ -33,6 +33,8 @@ interface SearchWorkspaceProps {
   onChangeRestaurantName: (value: string) => void;
   city: string;
   onChangeCity: (value: string) => void;
+  onSelectCity: (cityLabel: string, latLng?: LatLngPoint) => void;
+  cityAutoDetected: boolean;
   cityCuisine: string;
   onChangeCityCuisine: (value: string) => void;
   areaContext: AreaContext;
@@ -389,6 +391,250 @@ function RestaurantAutocompleteInput({
   );
 }
 
+interface CityAutocompleteInputProps {
+  value: string;
+  onChangeValue: (val: string) => void;
+  onSelectCity: (cityLabel: string, latLng?: LatLngPoint) => void;
+  isLoadingSearch: boolean;
+}
+
+function CityAutocompleteInput({
+  value,
+  onChangeValue,
+  onSelectCity,
+  isLoadingSearch,
+}: CityAutocompleteInputProps) {
+  const placesLib = useMapsLibrary('places');
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+  const [autocompleteEnabled, setAutocompleteEnabled] = useState(false);
+  const [highlightedIndex, setHighlightedIndex] = useState(-1);
+  const [isPickingCity, setIsPickingCity] = useState(false);
+
+  const autocompleteOptions = useMemo<Partial<google.maps.places.AutocompleteRequest>>(
+    () => ({
+      includedPrimaryTypes: ['(regions)'],
+    }),
+    [],
+  );
+
+  const { suggestions, isLoading: isFetchingSuggestions, error, retry, resetSession } =
+    useAutocompleteSuggestions(value, autocompleteOptions, autocompleteEnabled);
+
+  useEffect(() => {
+    setHighlightedIndex(-1);
+  }, [suggestions]);
+
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setIsDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  const handlePickSuggestion = useCallback(
+    async (suggestion: google.maps.places.AutocompleteSuggestion) => {
+      const pred = suggestion.placePrediction;
+      if (!pred) return;
+
+      const cleanLabel = pred.text.text.replace(/,\s*USA$/i, '').trim();
+
+      setAutocompleteEnabled(false);
+      setIsDropdownOpen(false);
+
+      if (!placesLib) {
+        resetSession();
+        onSelectCity(cleanLabel, undefined);
+        return;
+      }
+
+      setIsPickingCity(true);
+      try {
+        const place = pred.toPlace();
+        await place.fetchFields({ fields: ['location'] });
+        const lat = place.location?.lat();
+        const lng = place.location?.lng();
+        const coords =
+          typeof lat === 'number' && typeof lng === 'number'
+            ? { latitude: lat, longitude: lng }
+            : undefined;
+        resetSession();
+        onSelectCity(cleanLabel, coords);
+      } catch (err: unknown) {
+        if (isQuotaExceededError(err)) {
+          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+        }
+        resetSession();
+        onSelectCity(cleanLabel, undefined);
+      } finally {
+        setIsPickingCity(false);
+      }
+    },
+    [placesLib, onSelectCity, resetSession],
+  );
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (!isDropdownOpen || suggestions.length === 0) {
+      if (e.key === 'Escape') {
+        setIsDropdownOpen(false);
+      }
+      return;
+    }
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setHighlightedIndex((prev) => (prev + 1 < suggestions.length ? prev + 1 : 0));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setHighlightedIndex((prev) => (prev > 0 ? prev - 1 : suggestions.length - 1));
+    } else if (e.key === 'Enter' && highlightedIndex >= 0 && suggestions[highlightedIndex]) {
+      e.preventDefault();
+      void handlePickSuggestion(suggestions[highlightedIndex]);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setIsDropdownOpen(false);
+    }
+  };
+
+  const showDropdown =
+    isDropdownOpen &&
+    value.trim().length >= 2 &&
+    (isFetchingSuggestions || suggestions.length > 0 || Boolean(error));
+
+  return (
+    <div ref={containerRef} className="relative flex-1">
+      <MapPin
+        className="w-4 h-4 text-[#78857D] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+        aria-hidden="true"
+      />
+      <input
+        id="city-zip-input"
+        type="text"
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={showDropdown}
+        aria-controls="city-suggestions-listbox"
+        aria-activedescendant={
+          highlightedIndex >= 0 ? `city-suggestion-option-${highlightedIndex}` : undefined
+        }
+        value={value}
+        onChange={(e) => {
+          const next = e.target.value;
+          onChangeValue(next);
+          setAutocompleteEnabled(next.trim().length >= 2);
+          setIsDropdownOpen(next.trim().length >= 2);
+        }}
+        onFocus={() => {
+          if (value.trim().length >= 2 && autocompleteEnabled) {
+            setIsDropdownOpen(true);
+          }
+        }}
+        onKeyDown={handleKeyDown}
+        placeholder="Start typing a city or zip code..."
+        autoComplete="off"
+        required
+        className="w-full pl-9 pr-9 py-2.5 text-sm bg-[#FAFBF9] border border-[#D4DCD5] rounded-lg text-[#141B17] placeholder:text-[#78857D] focus:bg-white focus:outline-none focus:border-[#14532D]"
+      />
+
+      {(isFetchingSuggestions || isPickingCity) && !isLoadingSearch ? (
+        <Loader2
+          className="w-4 h-4 text-[#14532D] animate-spin absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none"
+          aria-hidden="true"
+        />
+      ) : value ? (
+        <button
+          type="button"
+          onClick={() => {
+            onChangeValue('');
+            resetSession();
+            setAutocompleteEnabled(false);
+            setIsDropdownOpen(false);
+          }}
+          aria-label="Clear city or zip code"
+          className="p-1 text-[#78857D] hover:text-[#141B17] absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
+        >
+          <X className="w-3.5 h-3.5" aria-hidden="true" />
+        </button>
+      ) : null}
+
+      {showDropdown ? (
+        <div className="absolute left-0 right-0 top-full mt-1.5 z-40 bg-white border border-[#D4DCD5] rounded-xl shadow-lg overflow-hidden">
+          {error ? (
+            <div
+              role="alert"
+              className="px-4 py-3 text-xs text-[#78350F] bg-[#FFFBEB] flex items-center justify-between gap-3"
+            >
+              <span>Could not load city suggestions right now. You can still submit directly.</span>
+              <button
+                type="button"
+                onClick={retry}
+                className="font-semibold underline text-[#14532D] shrink-0 cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          ) : null}
+
+          {isFetchingSuggestions && suggestions.length === 0 ? (
+            <div className="px-4 py-3 text-xs text-[#55635B] flex items-center gap-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#14532D]" aria-hidden="true" />
+              <span>Finding matching cities...</span>
+            </div>
+          ) : null}
+
+          {suggestions.length > 0 ? (
+            <ul
+              id="city-suggestions-listbox"
+              role="listbox"
+              aria-label="Matching cities and zip codes"
+              className="divide-y divide-[#EDF0ED] max-h-64 overflow-y-auto"
+            >
+              {suggestions.map((suggestion, index) => {
+                const pred = suggestion.placePrediction;
+                if (!pred) return null;
+                const mainText = pred.mainText?.text || pred.text.text;
+                const secondaryText = (pred.secondaryText?.text || '').replace(/,\s*USA$/i, '');
+                const isHighlighted = index === highlightedIndex;
+
+                return (
+                  <li
+                    key={pred.placeId || `${mainText}-${index}`}
+                    id={`city-suggestion-option-${index}`}
+                    role="option"
+                    aria-selected={isHighlighted}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      void handlePickSuggestion(suggestion);
+                    }}
+                    onMouseEnter={() => setHighlightedIndex(index)}
+                    className={`min-h-[42px] px-4 py-2.5 flex items-center gap-2.5 cursor-pointer transition-colors ${
+                      isHighlighted ? 'bg-[#F3F8F4]' : 'hover:bg-[#FAFBF9]'
+                    }`}
+                  >
+                    <MapPin className="w-3.5 h-3.5 text-[#14532D] shrink-0" aria-hidden="true" />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-semibold text-[#141B17] truncate">
+                        {mainText}
+                      </p>
+                      {secondaryText ? (
+                        <p className="text-xs text-[#55635B] truncate">{secondaryText}</p>
+                      ) : null}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function SearchWorkspace({
   activeMode,
   onChangeMode,
@@ -399,6 +645,8 @@ export function SearchWorkspace({
   onChangeRestaurantName,
   city,
   onChangeCity,
+  onSelectCity,
+  cityAutoDetected,
   cityCuisine,
   onChangeCityCuisine,
   areaContext,
@@ -606,31 +854,43 @@ export function SearchWorkspace({
             <div className="md:col-span-5">
               <label
                 htmlFor="city-zip-input"
-                className="block text-xs font-semibold text-[#3C4A42] mb-1.5"
+                className="flex items-center justify-between text-xs font-semibold text-[#3C4A42] mb-1.5"
               >
-                City or Zip Code
+                <span>City or Zip Code</span>
+                {cityAutoDetected && city.trim() ? (
+                  <span className="font-normal text-[11px] text-[#14532D]">Auto-detected</span>
+                ) : null}
               </label>
               <div className="flex items-stretch gap-2">
-                <div className="relative flex-1">
-                  <MapPin
-                    className="w-4 h-4 text-[#78857D] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                    aria-hidden="true"
-                  />
-                  <input
-                    id="city-zip-input"
-                    type="text"
+                {mapsAvailable ? (
+                  <CityAutocompleteInput
                     value={city}
-                    onChange={(e) => onChangeCity(e.target.value)}
-                    placeholder="e.g., Edison, NJ or 08820 or Chicago, IL"
-                    required
-                    className="w-full pl-9 pr-3 py-2.5 text-sm bg-[#FAFBF9] border border-[#D4DCD5] rounded-lg text-[#141B17] placeholder:text-[#78857D] focus:bg-white focus:outline-none focus:border-[#14532D]"
+                    onChangeValue={onChangeCity}
+                    onSelectCity={onSelectCity}
+                    isLoadingSearch={isLoading}
                   />
-                </div>
+                ) : (
+                  <div className="relative flex-1">
+                    <MapPin
+                      className="w-4 h-4 text-[#78857D] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="city-zip-input"
+                      type="text"
+                      value={city}
+                      onChange={(e) => onChangeCity(e.target.value)}
+                      placeholder="Start typing a city or zip code..."
+                      required
+                      className="w-full pl-9 pr-3 py-2.5 text-sm bg-[#FAFBF9] border border-[#D4DCD5] rounded-lg text-[#141B17] placeholder:text-[#78857D] focus:bg-white focus:outline-none focus:border-[#14532D]"
+                    />
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={onUseLocation}
                   disabled={isLocating}
-                  title="Share GPS coordinates for closer nearby restaurant results"
+                  title="Use GPS to detect your current city and nearby restaurants"
                   className={`inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     hasGpsCoords
                       ? 'bg-[#F3F8F4] border-[#14532D] text-[#14532D]'

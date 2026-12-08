@@ -492,6 +492,46 @@ async function startServer() {
     res.json(fallback);
   });
 
+  // Reverse-geocode GPS coordinates to a clean City, State label
+  app.get('/api/location/reverse', async (req, res) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      res.status(400).json({ error: 'Valid lat and lng query parameters are required.' });
+      return;
+    }
+
+    try {
+      const geoRes = await fetch(
+        `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${encodeURIComponent(String(lat))}&longitude=${encodeURIComponent(String(lng))}&localityLanguage=en`,
+        { signal: AbortSignal.timeout(3000) },
+      );
+      if (geoRes.ok) {
+        const data = (await geoRes.json()) as {
+          city?: string;
+          locality?: string;
+          principalSubdivisionCode?: string;
+          principalSubdivision?: string;
+          countryCode?: string;
+        };
+        const cityName = (data.city || data.locality || '').trim();
+        const rawSubCode = (data.principalSubdivisionCode || '').trim();
+        const regionShort = rawSubCode.includes('-')
+          ? rawSubCode.split('-').pop() || ''
+          : rawSubCode || (data.principalSubdivision || '').trim();
+        const label = [cityName, regionShort].filter(Boolean).join(', ');
+        if (label) {
+          res.json({ label });
+          return;
+        }
+      }
+    } catch {
+      // Quiet fallback if reverse lookup times out
+    }
+
+    res.json({ label: '' });
+  });
+
   // Tab 1: Search by Food Item
   app.post('/api/search/food', async (req, res) => {
     try {
@@ -698,7 +738,7 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
           : 'nearest operating branch');
 
       // Diet-agnostic server RAM cache so switching diets/allergens uses 0 Gemini calls
-      const rawMenuCacheKey = buildCacheKey('restaurant-tagged-v2', [
+      const rawMenuCacheKey = buildCacheKey('restaurant-tagged-v3', [
         targetName.toLowerCase(),
         targetLocationText.toLowerCase(),
         selectedBranch?.placeId || '',
@@ -750,19 +790,26 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
       }
 
       // Step 2: Google Search Grounding to fetch actual menu items and produce accurate, diet-agnostic ingredient tags
-      const searchPrompt = `You are a culinary ingredient & allergen menu auditor. Using Google Search, look up the real current menu and verified street address of "${targetName}" (${targetLocationText}).
+      const searchPrompt = `You are a culinary ingredient & allergen menu auditor. Using Google Search, look up the real current menu, vegetarian/vegan options, allergen/ingredient guide, and verified street address of "${targetName}" (${targetLocationText}).
 
 ${mapsText ? `GOOGLE MAPS PLACE DETAILS:\n${mapsText}\n` : ''}
 TASK:
-Audit 14 to 20 real signature dishes across appetizers, mains, sides, and breads/pasta from "${targetName}"'s actual menu. Include a realistic mix of vegetarian-friendly dishes, modifiable dishes, and popular menu items that contain blocked ingredients (so diners know what to avoid).
-For EACH dish, inspect its standard restaurant preparation honestly (do NOT ignore hidden restaurant ingredients such as onion/garlic/ginger in standard Indian curries, fish sauce/shrimp paste in Thai dishes, animal rennet in traditional Parmigiano-Reggiano/Pecorino, egg in mayo/aioli/fresh egg pasta/brioche, pine nuts in pesto, cashews in korma/makhani, potato/carrot/ginger/garlic in samosas or stir-fries, or wine/mirin in sauces).
+Audit 24 to 34 real signature dishes from "${targetName}"'s actual menu. If the restaurant has a large menu (such as a national chain), DO NOT omit popular vegetarian or plant-based items—prioritize comprehensive coverage of:
+1. Naturally meat-free, egg-free, and plant-forward Appetizers, Small Plates, Salads, Bowls, Pastas, Flatbreads/Pizzas, Veggie Burgers, Sides, and Desserts (for example: crispy/tempura cauliflower like Korean Fried Cauliflower, lettuce wraps, avocado toast, edamame, hummus, meatless pastas, etc.).
+2. Dishes that become safe by omitting a side dressing, cheese garnish, egg, or meat.
+3. Plus 5 to 6 popular non-vegetarian or non-modifiable dishes (so diners also clearly see what to avoid).
+
+For EACH dish, inspect its actual recipe and official allergen profile honestly:
+- Do NOT confuse a **side dipping sauce or optional garnish** with the dish core! For example, if a dish like Korean Fried Cauliflower uses an egg-free rice-flour batter and soy/chili glaze, and only comes with a **side of Ranch dressing** (which contains eggs/dairy), set \`eggs: true, dairy: true\` in \`contains\` AND include \`"eggs"\` and \`"dairy"\` in \`modifiableFlags\` with tip \`"Order without the side of ranch dressing"\`.
+- Do NOT ignore hidden ingredients: onion/garlic/ginger in standard curries, fish sauce/shrimp paste in Thai sauces, animal rennet in traditional Parmigiano-Reggiano/Pecorino/Romano (omit Parmesan = modifiable when it is a topping!), egg in mayonnaise/aioli/fresh egg pasta/brioche, pine nuts in pesto, cashews in korma/makhani, potato/carrot/ginger in samosas or stir-fries, or wine/mirin in sauces.
+- Note shared-fryer cross-contact in \`notes\` rather than falsely flagging an egg-free batter as containing egg.
 
 Tag EACH dish with exact booleans in "contains" for ALL 14 flags:
 - meatOrPoultry: meat, poultry, lard, tallow, chicken/beef/pork stock or broth
 - fishOrSeafood: fish, shellfish, shrimp paste, fish sauce, oyster sauce, bonito/dashi
-- eggs: whole eggs, egg mayo, aioli, egg wash, fresh egg pasta, tiramisu, custards
-- dairy: milk, butter, ghee, paneer, cream, yogurt, cheese, whey
-- animalRennetOrGelatin: traditional animal-rennet cheeses (Parmigiano-Reggiano, Pecorino, Gorgonzola, Gruyere unless vegetarian rennet) or gelatin
+- eggs: whole eggs, egg mayo/ranch, aioli, egg wash, fresh egg pasta, tiramisu, custards
+- dairy: milk, butter, ghee, paneer, cream, yogurt, cheese, ranch, whey
+- animalRennetOrGelatin: traditional animal-rennet cheeses (Parmigiano-Reggiano, Pecorino, Romano, Gorgonzola, Gruyere unless vegetarian rennet) or gelatin
 - alliums: onion, garlic, shallots, leeks, scallions/green onions, chives, onion/garlic powder or paste
 - alcoholOrWineVinegar: wine, beer, cooking wine, mirin, sake, Marsala, wine vinegar
 - rootVegetables: potato, sweet potato, carrot, beet, radish, turnip, ginger (fresh/powdered), turmeric root, tapioca, potato starch
@@ -774,8 +821,8 @@ Tag EACH dish with exact booleans in "contains" for ALL 14 flags:
 - sesame: sesame seeds, sesame oil, tahini
 
 Also populate:
-- "modifiableFlags": ONLY those true flags in "contains" that the kitchen can realistically omit or substitute on order (for example, omitting cheese garnish, skipping pine nuts, cooking a stir-fry without garlic/scallions, requesting oil instead of butter). NEVER mark pre-simmered core ingredients (like onion/garlic/ginger in a batch curry base, potato inside a samosa, meat in a meat dish, or bone broth) as modifiable!
-- "modificationTips": object mapping each flag listed in "modifiableFlags" to a short, concrete kitchen request (e.g. {"alliums": "Request freshly cooked without garlic or scallions", "dairy": "Order without butter or cheese"}).
+- "modifiableFlags": ONLY those true flags in "contains" that the kitchen can realistically omit or substitute on order (e.g. holding a side ranch/aioli dressing, omitting Parmesan cheese garnish, skipping pine nuts, cooking a stir-fry without garlic/scallions, requesting oil instead of butter). NEVER mark pre-simmered core ingredients (like onion/garlic/ginger in a batch curry base, potato inside a samosa, meat in a meat dish, or bone broth) as modifiable!
+- "modificationTips": object mapping each flag listed in "modifiableFlags" to a short, concrete kitchen request (e.g. {"eggs": "Order without the side of ranch dressing", "dairy": "Order without butter or ranch dressing"}).
 
 Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching this exact structure:
 {

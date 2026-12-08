@@ -79,7 +79,7 @@ export async function getCachedRestaurantMenu(
 }
 
 function buildSanitizedWriteFields(menu: CachedRestaurantMenu) {
-  const dishes = normalizeTaggedDishes(menu.dishes).slice(0, 25);
+  const dishes = normalizeTaggedDishes(menu.dishes).slice(0, 40);
   const expiresAtMs = Math.floor(Date.now() + CACHE_TTL_MS);
 
   const payload: Record<string, unknown> = {

@@ -41,7 +41,7 @@
         },
         "dishes": {
           "type": "array",
-          "description": "Bounded list (1 to 25) of ingredient-tagged menu dishes."
+          "description": "Bounded list (1 to 40) of ingredient-tagged menu dishes."
         },
         "expiresAtMs": {
           "type": "integer",

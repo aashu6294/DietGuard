@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { APIProvider } from '@vis.gl/react-google-maps';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import { DietaryRulesModal } from './components/DietaryRulesModal';
@@ -48,7 +48,10 @@ export default function App() {
   const [activeMode, setActiveMode] = useState<SearchMode>('food');
   const [foodItem, setFoodItem] = useState('Pesto Pasta');
   const [restaurantName, setRestaurantName] = useState('');
-  const [city, setCity] = useState('Edison, NJ');
+  const [city, setCity] = useState('');
+  const [cityLatLng, setCityLatLng] = useState<LatLngPoint | undefined>(undefined);
+  const [cityAutoDetected, setCityAutoDetected] = useState(false);
+  const userEditedCityRef = useRef(false);
   const [cityCuisine, setCityCuisine] = useState('');
 
   const [gpsLatLng, setGpsLatLng] = useState<LatLngPoint | undefined>(undefined);
@@ -103,6 +106,19 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
 
+    const resolveCityLabelFromCoords = async (coords: LatLngPoint): Promise<string> => {
+      try {
+        const res = await fetch(
+          `/api/location/reverse?lat=${encodeURIComponent(String(coords.latitude))}&lng=${encodeURIComponent(String(coords.longitude))}`,
+        );
+        if (!res.ok) return '';
+        const data = (await res.json()) as { label?: string };
+        return (data.label || '').trim();
+      } catch {
+        return '';
+      }
+    };
+
     const loadApproxArea = async () => {
       try {
         const res = await fetch('/api/location/approx');
@@ -110,6 +126,17 @@ export default function App() {
         const approx = (await res.json()) as AreaContext;
         if (cancelled) return;
         setAreaContext((prev) => (prev.source === 'gps' ? prev : approx));
+        if (
+          !userEditedCityRef.current &&
+          approx.source === 'auto' &&
+          approx.label &&
+          approx.label !== 'Nearest Area' &&
+          approx.label !== 'Current Area'
+        ) {
+          setCity(approx.label);
+          setCityLatLng(approx.latLng);
+          setCityAutoDetected(true);
+        }
       } catch {
         // Keep silent fallback label
       }
@@ -130,11 +157,21 @@ export default function App() {
                 longitude: pos.coords.longitude,
               };
               setGpsLatLng(coords);
-              setAreaContext((prev) => ({
-                label: prev.label === 'Nearest Area' ? 'Current GPS Location' : prev.label,
-                latLng: coords,
-                source: 'gps',
-              }));
+              void resolveCityLabelFromCoords(coords).then((resolvedLabel) => {
+                if (cancelled) return;
+                setAreaContext((prev) => ({
+                  label:
+                    resolvedLabel ||
+                    (prev.label === 'Nearest Area' ? 'Current GPS Location' : prev.label),
+                  latLng: coords,
+                  source: 'gps',
+                }));
+                if (!userEditedCityRef.current && resolvedLabel) {
+                  setCity(resolvedLabel);
+                  setCityLatLng(coords);
+                  setCityAutoDetected(true);
+                }
+              });
             },
             () => {
               // Ignore silently
@@ -213,7 +250,9 @@ export default function App() {
           ? activeBranch?.latLng ??
             gpsLatLng ??
             (explicitManualArea ? undefined : areaContext.latLng)
-          : gpsLatLng ?? areaContext.latLng;
+          : overrides?.cityVal && overrides.cityVal.trim() !== city.trim()
+            ? undefined
+            : cityLatLng ?? (cityAutoDetected ? gpsLatLng ?? areaContext.latLng : undefined);
 
       if (modeToRun !== 'restaurant' && !targetCity) {
         setErrorMsg('Please enter a city or zip code.');
@@ -338,6 +377,8 @@ export default function App() {
     },
     [
       city,
+      cityLatLng,
+      cityAutoDetected,
       cityCuisine,
       foodItem,
       restaurantName,
@@ -366,12 +407,28 @@ export default function App() {
         };
         setGpsLatLng(coords);
         setManualAreaCity('');
-        setAreaContext((prev) => ({
-          label: prev.label === 'Nearest Area' ? 'Current GPS Location' : prev.label,
-          latLng: coords,
-          source: 'gps',
-        }));
-        setIsLocating(false);
+        void fetch(
+          `/api/location/reverse?lat=${encodeURIComponent(String(coords.latitude))}&lng=${encodeURIComponent(String(coords.longitude))}`,
+        )
+          .then((res) => (res.ok ? (res.json() as Promise<{ label?: string }>) : { label: '' }))
+          .catch(() => ({ label: '' }))
+          .then((data) => {
+            const resolvedLabel = (data.label || '').trim();
+            setAreaContext((prev) => ({
+              label:
+                resolvedLabel ||
+                (prev.label === 'Nearest Area' ? 'Current GPS Location' : prev.label),
+              latLng: coords,
+              source: 'gps',
+            }));
+            if (resolvedLabel) {
+              userEditedCityRef.current = false;
+              setCity(resolvedLabel);
+              setCityLatLng(coords);
+              setCityAutoDetected(true);
+            }
+            setIsLocating(false);
+          });
       },
       () => {
         setIsLocating(false);
@@ -382,6 +439,20 @@ export default function App() {
       { timeout: 8000 },
     );
   };
+
+  const handleCityInputChange = useCallback((val: string) => {
+    userEditedCityRef.current = true;
+    setCity(val);
+    setCityLatLng(undefined);
+    setCityAutoDetected(false);
+  }, []);
+
+  const handleSelectCity = useCallback((cityLabel: string, coords?: LatLngPoint) => {
+    userEditedCityRef.current = true;
+    setCity(cityLabel);
+    setCityLatLng(coords);
+    setCityAutoDetected(false);
+  }, []);
 
   const handleSelectBranch = useCallback(
     (branch: SelectedBranch | null, runImmediately = false) => {
@@ -407,7 +478,10 @@ export default function App() {
     setActiveMode(presetMode);
     if (presetMode === 'food') {
       const target = presetCity || city;
+      userEditedCityRef.current = true;
       setCity(target);
+      setCityLatLng(undefined);
+      setCityAutoDetected(false);
       setFoodItem(primary);
       void runSearch('food', { food: primary, cityVal: target });
     } else if (presetMode === 'restaurant') {
@@ -420,7 +494,10 @@ export default function App() {
       });
     } else {
       const target = presetCity || city;
+      userEditedCityRef.current = true;
       setCity(target);
+      setCityLatLng(undefined);
+      setCityAutoDetected(false);
       setCityCuisine(primary);
       void runSearch('city', { cityVal: target, cuisineVal: primary });
     }
@@ -516,7 +593,9 @@ export default function App() {
           restaurantName={restaurantName}
           onChangeRestaurantName={setRestaurantName}
           city={city}
-          onChangeCity={setCity}
+          onChangeCity={handleCityInputChange}
+          onSelectCity={handleSelectCity}
+          cityAutoDetected={cityAutoDetected}
           cityCuisine={cityCuisine}
           onChangeCityCuisine={setCityCuisine}
           areaContext={areaContext}

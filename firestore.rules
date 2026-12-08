@@ -61,7 +61,7 @@ service cloud.firestore {
         data.overview is string && data.overview.size() >= 1 && data.overview.size() <= 600 &&
         isValidOptionalString(data, 'placeId', 160) &&
         isValidOptionalString(data, 'mapsUrl', 500) &&
-        data.dishes is list && data.dishes.size() >= 1 && data.dishes.size() <= 25 &&
+        data.dishes is list && data.dishes.size() >= 1 && data.dishes.size() <= 40 &&
         data.dishes[0] is map &&
         data.expiresAtMs is int && data.expiresAtMs > 0 &&
         isValidId(data.createdBy) &&

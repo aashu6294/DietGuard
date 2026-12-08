@@ -144,13 +144,13 @@ export function buildMenuCacheId(
   if (placeId?.trim()) {
     const safePlace = sanitizePlaceId(placeId.trim());
     if (safePlace.length >= 4) {
-      return `pl-${safePlace}`;
+      return `v2-pl-${safePlace}`;
     }
   }
   const nameSlug = slugPart(restaurantName, 64) || 'restaurant';
   const areaSlug = extractCityToken(cityOrAddress);
-  const combined = areaSlug ? `rm-${nameSlug}-${areaSlug}` : `rm-${nameSlug}`;
-  return combined.slice(0, 120).replace(/-+$/g, '') || 'rm-restaurant';
+  const combined = areaSlug ? `v2-rm-${nameSlug}-${areaSlug}` : `v2-rm-${nameSlug}`;
+  return combined.slice(0, 120).replace(/-+$/g, '') || 'v2-rm-restaurant';
 }
 
 export function buildCandidateMenuIds(
@@ -174,7 +174,7 @@ export function buildCandidateMenuIds(
     const rawAreaSlug = slugPart(cityOrAddress, 42);
     const nameSlug = slugPart(restaurantName, 64);
     if (nameSlug && rawAreaSlug) {
-      add(`rm-${nameSlug}-${rawAreaSlug}`.slice(0, 120).replace(/-+$/g, ''));
+      add(`v2-rm-${nameSlug}-${rawAreaSlug}`.slice(0, 120).replace(/-+$/g, ''));
     }
   }
   add(buildMenuCacheId(restaurantName));
@@ -255,7 +255,7 @@ export function normalizeTaggedDishes(rawDishes: unknown): TaggedMenuDish[] {
 
   return rawDishes
     .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'))
-    .slice(0, 25)
+    .slice(0, 40)
     .map((d) => {
       const contains = createEmptyContainsFlags();
       const rawContains =
