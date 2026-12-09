@@ -259,53 +259,16 @@ export function ResultViews({
                     </div>
                   </div>
 
-                  <div className="pt-3 border-t border-[#EDF0ED] flex flex-wrap items-center justify-between gap-2.5">
-                    <div className="flex items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onInspectRestaurant(item.restaurantName, result.city)
-                        }
-                        className="text-xs font-medium text-[#3C4A42] hover:text-[#14532D] hover:underline cursor-pointer whitespace-nowrap"
-                      >
-                        View full menu details
-                      </button>
-
-                      {(() => {
-                        const saveId = buildSavedRestaurantId(
-                          item.restaurantName,
-                          result.city || item.address,
-                        );
-                        const isSaved = savedRestaurantIds.has(saveId);
-                        return (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onToggleSaveRestaurant({
-                                id: saveId,
-                                restaurantName: item.restaurantName,
-                                address: item.address || result.city,
-                                cuisine: item.cuisine || 'Restaurant',
-                                city: result.city,
-                                mapsUrl: item.mapsUrl,
-                              })
-                            }
-                            aria-pressed={isSaved}
-                            className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                              isSaved
-                                ? 'bg-[#F3F8F4] border-[#B8D4BE] text-[#14532D]'
-                                : 'bg-white border-[#D4DCD5] text-[#4A554E] hover:border-[#14532D] hover:text-[#14532D]'
-                            }`}
-                          >
-                            <Bookmark
-                              className={`w-3.5 h-3.5 ${isSaved ? 'fill-[#14532D]' : ''}`}
-                              aria-hidden="true"
-                            />
-                            <span>{isSaved ? 'Saved' : 'Save'}</span>
-                          </button>
-                        );
-                      })()}
-                    </div>
+                  <div className="pt-3 border-t border-[#EDF0ED] flex items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onInspectRestaurant(item.restaurantName, result.city)
+                      }
+                      className="text-xs font-medium text-[#3C4A42] hover:text-[#14532D] hover:underline cursor-pointer whitespace-nowrap"
+                    >
+                      View full menu details
+                    </button>
 
                     <button
                       type="button"
@@ -725,75 +688,20 @@ export function ResultViews({
               className="bg-white border border-[#DCE2DD] rounded-xl p-4 sm:p-5 flex flex-col justify-between gap-3.5"
             >
               <div className="space-y-1.5">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-xs font-mono tabular-nums text-[#55635B]">
-                        #{idx + 1}
-                      </span>
-                      <span
-                        className={`w-2 h-2 rounded-full shrink-0 ${tierDotClass}`}
-                        aria-hidden="true"
-                      />
-                      <h3 className="text-base font-semibold text-[#141B17] leading-snug">
-                        {rest.restaurantName}
-                      </h3>
-                    </div>
-                    <p className="text-xs text-[#55635B] mt-0.5">{rest.cuisine}</p>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-mono tabular-nums text-[#55635B]">
+                      #{idx + 1}
+                    </span>
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${tierDotClass}`}
+                      aria-hidden="true"
+                    />
+                    <h3 className="text-base font-semibold text-[#141B17] leading-snug">
+                      {rest.restaurantName}
+                    </h3>
                   </div>
-
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {(() => {
-                      const saveId = buildSavedRestaurantId(
-                        rest.restaurantName,
-                        result.city || rest.address,
-                      );
-                      const isSaved = savedRestaurantIds.has(saveId);
-                      return (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onToggleSaveRestaurant({
-                              id: saveId,
-                              restaurantName: rest.restaurantName,
-                              address: rest.address || result.city,
-                              cuisine: rest.cuisine || 'Restaurant',
-                              city: result.city,
-                              mapsUrl: rest.mapsUrl,
-                            })
-                          }
-                          aria-pressed={isSaved}
-                          aria-label={
-                            isSaved
-                              ? `Remove ${rest.restaurantName} from saved`
-                              : `Save ${rest.restaurantName}`
-                          }
-                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                            isSaved
-                              ? 'bg-[#14532D] border-[#14532D] text-white'
-                              : 'bg-white border-[#D4DCD5] text-[#4A554E] hover:border-[#14532D] hover:text-[#14532D]'
-                          }`}
-                        >
-                          <Bookmark
-                            className={`w-3.5 h-3.5 ${isSaved ? 'fill-white' : ''}`}
-                            aria-hidden="true"
-                          />
-                          <span>{isSaved ? 'Saved' : 'Save'}</span>
-                        </button>
-                      );
-                    })()}
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onInspectRestaurant(rest.restaurantName, result.city)
-                      }
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#14532D] bg-[#F3F8F4] border border-[#B8D4BE] hover:bg-[#E7F2EA] rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                    >
-                      <span>View Menu Details</span>
-                      <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
+                  <p className="text-xs text-[#55635B] mt-0.5">{rest.cuisine}</p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#4A554E]">
@@ -818,18 +726,68 @@ export function ResultViews({
                 ) : null}
               </div>
 
-              <div className="pt-3 border-t border-[#EDF0ED] grid grid-cols-3 gap-2 text-center tabular-nums">
-                <div className="rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] py-2 px-2">
-                  <p className="text-sm font-bold text-[#15803D]">{readyCount}</p>
-                  <p className="text-[11px] font-medium text-[#166534]">Ready</p>
+              <div className="space-y-3">
+                <div className="pt-3 border-t border-[#EDF0ED] grid grid-cols-3 gap-2 text-center tabular-nums">
+                  <div className="rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] py-2 px-2">
+                    <p className="text-sm font-bold text-[#15803D]">{readyCount}</p>
+                    <p className="text-[11px] font-medium text-[#166534]">Ready</p>
+                  </div>
+                  <div className="rounded-lg bg-[#FFFBEB] border border-[#FDE68A] py-2 px-2">
+                    <p className="text-sm font-bold text-[#B45309]">{tweaksCount}</p>
+                    <p className="text-[11px] font-medium text-[#92400E]">Tweaks</p>
+                  </div>
+                  <div className="rounded-lg bg-[#FEF2F2] border border-[#FECACA] py-2 px-2">
+                    <p className="text-sm font-bold text-[#B91C1C]">{avoidCount}</p>
+                    <p className="text-[11px] font-medium text-[#991B1B]">Avoid</p>
+                  </div>
                 </div>
-                <div className="rounded-lg bg-[#FFFBEB] border border-[#FDE68A] py-2 px-2">
-                  <p className="text-sm font-bold text-[#B45309]">{tweaksCount}</p>
-                  <p className="text-[11px] font-medium text-[#92400E]">Tweaks</p>
-                </div>
-                <div className="rounded-lg bg-[#FEF2F2] border border-[#FECACA] py-2 px-2">
-                  <p className="text-sm font-bold text-[#B91C1C]">{avoidCount}</p>
-                  <p className="text-[11px] font-medium text-[#991B1B]">Avoid</p>
+
+                <div className="pt-2.5 border-t border-[#EDF0ED] flex flex-wrap items-center justify-between gap-2">
+                  {(() => {
+                    const saveId = buildSavedRestaurantId(
+                      rest.restaurantName,
+                      result.city || rest.address,
+                    );
+                    const isSaved = savedRestaurantIds.has(saveId);
+                    return (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onToggleSaveRestaurant({
+                            id: saveId,
+                            restaurantName: rest.restaurantName,
+                            address: rest.address || result.city,
+                            cuisine: rest.cuisine || 'Restaurant',
+                            city: result.city,
+                            mapsUrl: rest.mapsUrl,
+                          })
+                        }
+                        aria-pressed={isSaved}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                          isSaved
+                            ? 'bg-[#14532D] border-[#14532D] text-white hover:bg-[#114224]'
+                            : 'bg-white border-[#D4DCD5] text-[#4A554E] hover:border-[#14532D] hover:text-[#14532D]'
+                        }`}
+                      >
+                        <Bookmark
+                          className={`w-3.5 h-3.5 ${isSaved ? 'fill-white' : ''}`}
+                          aria-hidden="true"
+                        />
+                        <span>{isSaved ? 'Saved Restaurant' : 'Save Restaurant'}</span>
+                      </button>
+                    );
+                  })()}
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onInspectRestaurant(rest.restaurantName, result.city)
+                    }
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#14532D] bg-[#F3F8F4] border border-[#B8D4BE] hover:bg-[#E7F2EA] rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                  >
+                    <span>View Menu Details</span>
+                    <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
                 </div>
               </div>
             </article>
