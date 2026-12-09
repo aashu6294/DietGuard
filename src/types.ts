@@ -176,6 +176,65 @@ export interface SelectedDish {
   modificationNote: string;
 }
 
+export interface SavedRestaurant {
+  id: string;
+  restaurantName: string;
+  address: string;
+  cuisine: string;
+  city: string;
+  placeId?: string;
+  mapsUrl?: string;
+  notes?: string;
+  savedAtMs: number;
+}
+
+export interface SavedDish {
+  id: string;
+  restaurantName: string;
+  restaurantAddress: string;
+  city: string;
+  dishName: string;
+  safetyStatus: 'safe' | 'modifiable';
+  modificationNote: string;
+  placeId?: string;
+  savedAtMs: number;
+}
+
+export interface UserProfileRecord {
+  uid: string;
+  email: string;
+  displayName: string;
+  savedCount: number;
+  savedDishCount: number;
+  createdAtMs: number;
+  lastSeenAtMs: number;
+}
+
+export interface AdminUserInsight extends UserProfileRecord {
+  savedRestaurants: SavedRestaurant[];
+  savedDishes: SavedDish[];
+  savesLoaded: boolean;
+}
+
+export interface TopSavedRestaurantStat {
+  key: string;
+  restaurantName: string;
+  cuisine: string;
+  city: string;
+  address: string;
+  mapsUrl?: string;
+  saveCount: number;
+}
+
+export interface AdminInsightsSummary {
+  users: AdminUserInsight[];
+  topRestaurants: TopSavedRestaurantStat[];
+  totalUsers: number;
+  totalCloudSaves: number;
+  totalCloudSavedDishes: number;
+  uniqueRestaurants: number;
+}
+
 export interface DietRuleDefinition {
   id: DietType;
   label: string;

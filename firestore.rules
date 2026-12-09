@@ -24,8 +24,29 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isVerifiedGoogleAccount() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedGoogleAccount() &&
+        isValidId(userId) &&
+        request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedGoogleAccount() &&
+        request.auth.token.email == 'aasutoshmehta6294@gmail.com';
+    }
+
     function isValidOptionalString(data, field, maxLen) {
       return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalIntRange(data, field, minVal, maxVal) {
+      return !(field in data) || (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
     }
 
     function isValidRestaurantMenu(data) {
@@ -71,9 +92,9 @@ service cloud.firestore {
     }
 
     function isWithinCacheTtl(data) {
-      // Strictly cap TTL at 21 days (1814400000 ms) from server write time
+      // Strictly cap TTL at 30 days (2592000000 ms) from server write time for Google Maps ToS compliance
       return data.expiresAtMs > request.time.toMillis() &&
-        data.expiresAtMs <= request.time.toMillis() + 1814400000;
+        data.expiresAtMs <= request.time.toMillis() + 2592000000;
     }
 
     function isOwnerRefreshAction() {
@@ -82,6 +103,97 @@ service cloud.firestore {
 
     function isExpiredMenuRefreshAction() {
       return existing().expiresAtMs <= request.time.toMillis();
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'savedCount',
+          'createdAt',
+          'lastSeenAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'savedCount',
+          'savedDishCount',
+          'createdAt',
+          'lastSeenAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.displayName is string && data.displayName.size() <= 120 &&
+        data.savedCount is int && data.savedCount >= 0 && data.savedCount <= 100 &&
+        isValidOptionalIntRange(data, 'savedDishCount', 0, 200) &&
+        data.createdAt is timestamp &&
+        data.lastSeenAt is timestamp;
+    }
+
+    function isValidSavedRestaurant(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'restaurantName',
+          'address',
+          'cuisine',
+          'city',
+          'savedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'restaurantName',
+          'address',
+          'cuisine',
+          'city',
+          'placeId',
+          'mapsUrl',
+          'notes',
+          'savedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.restaurantName is string && data.restaurantName.size() >= 1 && data.restaurantName.size() <= 160 &&
+        data.address is string && data.address.size() >= 1 && data.address.size() <= 240 &&
+        data.cuisine is string && data.cuisine.size() >= 1 && data.cuisine.size() <= 80 &&
+        data.city is string && data.city.size() >= 1 && data.city.size() <= 120 &&
+        isValidOptionalString(data, 'placeId', 160) &&
+        isValidOptionalString(data, 'mapsUrl', 500) &&
+        isValidOptionalString(data, 'notes', 240) &&
+        data.savedAt is timestamp;
+    }
+
+    function isValidSavedDish(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'restaurantName',
+          'restaurantAddress',
+          'city',
+          'dishName',
+          'safetyStatus',
+          'modificationNote',
+          'savedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'restaurantName',
+          'restaurantAddress',
+          'city',
+          'dishName',
+          'safetyStatus',
+          'modificationNote',
+          'placeId',
+          'savedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.restaurantName is string && data.restaurantName.size() >= 1 && data.restaurantName.size() <= 160 &&
+        data.restaurantAddress is string && data.restaurantAddress.size() >= 1 && data.restaurantAddress.size() <= 240 &&
+        data.city is string && data.city.size() >= 1 && data.city.size() <= 120 &&
+        data.dishName is string && data.dishName.size() >= 1 && data.dishName.size() <= 160 &&
+        data.safetyStatus in ['safe', 'modifiable'] &&
+        data.modificationNote is string && data.modificationNote.size() <= 400 &&
+        isValidOptionalString(data, 'placeId', 160) &&
+        data.savedAt is timestamp;
     }
 
     // Shared Ingredient-Tagged Restaurant Menu Cache (Non-PII, Single-Doc Get Only, Anonymous Auth Supported)
@@ -137,7 +249,98 @@ service cloud.firestore {
 
       allow delete: if isSignedIn() &&
         isValidId(menuId) &&
-        existing().createdBy == request.auth.uid;
+        (existing().createdBy == request.auth.uid || isAdmin());
+    }
+
+    // Private User Profiles (Owner Read/Write + Verified Admin Read-Only Insights)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isVerifiedOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedOwner(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().email == request.auth.token.email &&
+        incoming().createdAt == request.time &&
+        incoming().lastSeenAt == request.time;
+
+      allow update: if isVerifiedOwner(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().email == request.auth.token.email &&
+        incoming().lastSeenAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'email',
+          'displayName',
+          'savedCount',
+          'savedDishCount',
+          'lastSeenAt'
+        ]);
+
+      allow delete: if isValidId(userId) && (isVerifiedOwner(userId) || isAdmin());
+    }
+
+    // Private Per-User Saved Restaurants (Owner Full CRUD + Verified Admin Read-Only Insights)
+    match /users/{userId}/savedRestaurants/{savedId} {
+      allow get: if isValidId(userId) && isValidId(savedId) && (isVerifiedOwner(userId) || isAdmin());
+      allow list: if isAdmin() || (isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid);
+
+      allow create: if isVerifiedOwner(userId) &&
+        isValidId(savedId) &&
+        isValidSavedRestaurant(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().savedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId) &&
+        isValidId(savedId) &&
+        isValidSavedRestaurant(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().savedAt == existing().savedAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'restaurantName',
+          'address',
+          'cuisine',
+          'city',
+          'placeId',
+          'mapsUrl',
+          'notes'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId) &&
+        isValidId(savedId) &&
+        existing().ownerId == request.auth.uid;
+    }
+
+    // Private Per-User Saved Favorite Dishes (Owner Full CRUD + Verified Admin Read-Only Insights)
+    match /users/{userId}/savedDishes/{savedDishId} {
+      allow get: if isValidId(userId) && isValidId(savedDishId) && (isVerifiedOwner(userId) || isAdmin());
+      allow list: if isAdmin() || (isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid);
+
+      allow create: if isVerifiedOwner(userId) &&
+        isValidId(savedDishId) &&
+        isValidSavedDish(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().savedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId) &&
+        isValidId(savedDishId) &&
+        isValidSavedDish(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().savedAt == existing().savedAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'restaurantName',
+          'restaurantAddress',
+          'city',
+          'dishName',
+          'safetyStatus',
+          'modificationNote',
+          'placeId'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId) &&
+        isValidId(savedDishId) &&
+        existing().ownerId == request.auth.uid;
     }
   }
 }

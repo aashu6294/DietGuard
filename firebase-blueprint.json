@@ -2,7 +2,7 @@
   "entities": {
     "RestaurantMenuCache": {
       "title": "RestaurantMenuCache",
-      "description": "Shared ingredient-tagged restaurant menu cache (21-day TTL) used to filter dishes across all diets and allergens without repeat AI calls.",
+      "description": "Shared ingredient-tagged restaurant menu cache (up to 30-day TTL) used to filter dishes across all diets and allergens without repeat AI calls.",
       "type": "object",
       "properties": {
         "restaurantName": {
@@ -45,21 +45,21 @@
         },
         "expiresAtMs": {
           "type": "integer",
-          "description": "Cache expiration timestamp in epoch milliseconds (max 21 days from write time)."
+          "description": "Cache expiration timestamp in epoch milliseconds (max 30 days from write time)."
         },
         "createdBy": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "UID of the verified user who initially cached this menu."
+          "description": "UID of the user who initially cached this menu."
         },
         "updatedBy": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "UID of the verified user who last refreshed this menu."
+          "description": "UID of the user who last refreshed this menu."
         },
         "createdAt": {
           "type": "string",
@@ -84,6 +84,191 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private profile record for verified Google-authenticated users, readable only by the owning user or app admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Verified Google account email."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "User display name from Google profile."
+        },
+        "savedCount": {
+          "type": "integer",
+          "description": "Current count of cloud-saved restaurants (0 to 100)."
+        },
+        "savedDishCount": {
+          "type": "integer",
+          "description": "Optional current count of cloud-saved dishes (0 to 200)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the user first signed in."
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the user was last active."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "savedCount",
+        "createdAt",
+        "lastSeenAt"
+      ]
+    },
+    "SavedRestaurant": {
+      "title": "SavedRestaurant",
+      "description": "Private user-bookmarked restaurant synced across devices for signed-in users.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the owning signed-in user."
+        },
+        "restaurantName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Saved restaurant name."
+        },
+        "address": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Restaurant street address or area."
+        },
+        "cuisine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Restaurant cuisine label."
+        },
+        "city": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "City or area associated with the restaurant."
+        },
+        "placeId": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Optional Google Maps Place ID."
+        },
+        "mapsUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional Google Maps URL."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Optional short dietary note."
+        },
+        "savedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the restaurant was saved."
+        }
+      },
+      "required": [
+        "ownerId",
+        "restaurantName",
+        "address",
+        "cuisine",
+        "city",
+        "savedAt"
+      ]
+    },
+    "SavedDish": {
+      "title": "SavedDish",
+      "description": "Private user-bookmarked favorite dish and required dietary tweak at a specific restaurant.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the owning signed-in user."
+        },
+        "restaurantName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Name of the restaurant serving this dish."
+        },
+        "restaurantAddress": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Restaurant street address or area."
+        },
+        "city": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "City or area associated with the restaurant."
+        },
+        "dishName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Saved dish name."
+        },
+        "safetyStatus": {
+          "type": "string",
+          "enum": ["safe", "modifiable"],
+          "description": "Whether the dish is safe as-is or requires kitchen tweaks."
+        },
+        "modificationNote": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Required dietary tweak note (empty string when safe as-is)."
+        },
+        "placeId": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Optional Google Maps Place ID."
+        },
+        "savedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the dish was saved."
+        }
+      },
+      "required": [
+        "ownerId",
+        "restaurantName",
+        "restaurantAddress",
+        "city",
+        "dishName",
+        "safetyStatus",
+        "modificationNote",
+        "savedAt"
+      ]
     }
   },
   "firestore": {
@@ -92,6 +277,24 @@
         "$ref": "#/entities/RestaurantMenuCache"
       },
       "description": "Shared ingredient-tagged restaurant menus keyed by deterministic normalized menuId (placeId or restaurant-city slug)."
+    },
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Private user profile for verified signed-in users (owner read/write, admin read-only insights)."
+    },
+    "/users/{userId}/savedRestaurants/{savedId}": {
+      "schema": {
+        "$ref": "#/entities/SavedRestaurant"
+      },
+      "description": "Private bookmarked restaurants owned by a verified signed-in user (admin read-only insights)."
+    },
+    "/users/{userId}/savedDishes/{savedDishId}": {
+      "schema": {
+        "$ref": "#/entities/SavedDish"
+      },
+      "description": "Private bookmarked favorite dishes owned by a verified signed-in user (admin read-only insights)."
     }
   }
 }

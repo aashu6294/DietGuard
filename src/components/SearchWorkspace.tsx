@@ -802,7 +802,7 @@ export function SearchWorkspace({
                   type="text"
                   value={foodItem}
                   onChange={(e) => onChangeFoodItem(e.target.value)}
-                  placeholder="e.g., Pesto Pasta, Paneer Tikka, Pad Thai"
+                  placeholder="e.g., Paneer Tikka, Margherita Pizza, Pad Thai"
                   required
                   className="w-full pl-9 pr-3 py-2.5 text-sm bg-[#FAFBF9] border border-[#D4DCD5] rounded-lg text-[#141B17] placeholder:text-[#78857D] focus:bg-white focus:outline-none focus:border-[#14532D]"
                 />

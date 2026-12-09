@@ -1,20 +1,50 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { APIProvider } from '@vis.gl/react-google-maps';
-import { AlertCircle, RefreshCw } from 'lucide-react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { AlertCircle, Bookmark, RefreshCw, X } from 'lucide-react';
+import { AdminInsightsModal } from './components/AdminInsightsModal';
 import { DietaryRulesModal } from './components/DietaryRulesModal';
 import { DietProfileBar } from './components/DietProfileBar';
-import { PreOrderSafetyModal } from './components/PreOrderSafetyModal';
-import { ResultViews } from './components/ResultViews';
+import {
+  ResultViews,
+  type SaveDishCandidate,
+  type SaveRestaurantCandidate,
+} from './components/ResultViews';
+import { SafetyAcknowledgmentModal } from './components/SafetyAcknowledgmentModal';
+import { SavedRestaurantsDrawer } from './components/SavedRestaurantsDrawer';
 import { SearchWorkspace } from './components/SearchWorkspace';
 import { TopNavHeader } from './components/TopNavHeader';
+import { WelcomeSyncModal } from './components/WelcomeSyncModal';
 import {
   buildCandidateMenuIds,
   evaluateTaggedMenu,
 } from './lib/dietEvaluator';
 import {
+  auth,
+  isAdminUser,
+  isVerifiedGoogleUser,
+  signInWithGoogle,
+  signOutToGuest,
+} from './lib/firebase';
+import {
   getCachedRestaurantMenu,
   saveCachedRestaurantMenu,
 } from './lib/menuCache';
+import {
+  deleteCloudSavedDish,
+  loadLocalSavedDishes,
+  mergeLocalAndCloudSavedDishes,
+  saveLocalSavedDishes,
+  upsertCloudSavedDish,
+} from './lib/savedDishes';
+import {
+  deleteCloudSavedRestaurant,
+  loadLocalSavedRestaurants,
+  mergeLocalAndCloudSaved,
+  saveLocalSavedRestaurants,
+  upsertCloudSavedRestaurant,
+} from './lib/savedRestaurants';
+import { upsertUserProfile } from './lib/userProfiles';
 import type {
   AreaContext,
   CachedRestaurantMenu,
@@ -24,9 +54,10 @@ import type {
   GroundingLink,
   LatLngPoint,
   RestaurantSearchResponse,
+  SavedDish,
+  SavedRestaurant,
   SearchMode,
   SelectedBranch,
-  SelectedDish,
 } from './types';
 
 type AnySearchResult =
@@ -37,6 +68,28 @@ type AnySearchResult =
 const MAPS_API_KEY =
   (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined)?.trim() || '';
 
+const WELCOME_MODAL_KEY = 'dietguard_welcome_modal_dismissed_v1';
+const FIRST_SAVE_PROMPT_KEY = 'dietguard_first_save_prompt_seen_v1';
+const SAFETY_ACK_KEY = 'dietguard_safety_acknowledged_v1';
+
+function readStorageFlag(key: string): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeStorageFlag(key: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, '1');
+  } catch {
+    // Ignore storage write issues
+  }
+}
+
 export default function App() {
   const [profile, setProfile] = useState<DietaryProfile>({
     diet: null,
@@ -46,7 +99,7 @@ export default function App() {
   });
 
   const [activeMode, setActiveMode] = useState<SearchMode>('food');
-  const [foodItem, setFoodItem] = useState('Pesto Pasta');
+  const [foodItem, setFoodItem] = useState('');
   const [restaurantName, setRestaurantName] = useState('');
   const [city, setCity] = useState('');
   const [cityLatLng, setCityLatLng] = useState<LatLngPoint | undefined>(undefined);
@@ -76,9 +129,106 @@ export default function App() {
   const [activeCacheSource, setActiveCacheSource] = useState<'firestore' | 'live'>('live');
   const [cacheSaveState, setCacheSaveState] = useState<'idle' | 'saved'>('idle');
 
-  const [selectedDishes, setSelectedDishes] = useState<SelectedDish[]>([]);
-  const [isOrderModalOpen, setIsOrderModalOpen] = useState(false);
   const [isRulesModalOpen, setIsRulesModalOpen] = useState(false);
+
+  // One-time safety acknowledgment gate before displaying first search result
+  const safetyAcknowledgedRef = useRef<boolean>(readStorageFlag(SAFETY_ACK_KEY));
+  const [isSafetyGateOpen, setIsSafetyGateOpen] = useState(false);
+  const pendingSearchRef = useRef<{
+    mode: SearchMode;
+    overrides?: {
+      food?: string;
+      restaurant?: string;
+      cityVal?: string;
+      cuisineVal?: string;
+      branch?: SelectedBranch | null;
+      forceRefresh?: boolean;
+    };
+  } | null>(null);
+
+  // Hybrid Saved Restaurants & Dishes (works offline/anonymous via localStorage; auto-syncs via optional Google Sign-In)
+  const [savedRestaurants, setSavedRestaurants] = useState<SavedRestaurant[]>(() =>
+    loadLocalSavedRestaurants(),
+  );
+  const savedRestaurantsRef = useRef<SavedRestaurant[]>(savedRestaurants);
+  const [savedDishes, setSavedDishes] = useState<SavedDish[]>(() =>
+    loadLocalSavedDishes(),
+  );
+  const savedDishesRef = useRef<SavedDish[]>(savedDishes);
+  const [isSavedDrawerOpen, setIsSavedDrawerOpen] = useState(false);
+  const [savedDrawerTab, setSavedDrawerTab] = useState<'restaurants' | 'dishes'>('restaurants');
+  const [isAdminModalOpen, setIsAdminModalOpen] = useState(false);
+  const [googleUser, setGoogleUser] = useState<User | null>(null);
+  const [isAuthChecked, setIsAuthChecked] = useState(false);
+  const [isAuthBusy, setIsAuthBusy] = useState(false);
+  const [isSyncingSaved, setIsSyncingSaved] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [welcomeDismissed, setWelcomeDismissed] = useState<boolean>(() =>
+    readStorageFlag(WELCOME_MODAL_KEY),
+  );
+  const [firstSavePromptName, setFirstSavePromptName] = useState<string | null>(
+    null,
+  );
+
+  const isAdmin = isAdminUser(googleUser);
+
+  useEffect(() => {
+    savedRestaurantsRef.current = savedRestaurants;
+  }, [savedRestaurants]);
+
+  useEffect(() => {
+    savedDishesRef.current = savedDishes;
+  }, [savedDishes]);
+
+  const savedRestaurantIds = useMemo(
+    () => new Set(savedRestaurants.map((item) => item.id)),
+    [savedRestaurants],
+  );
+
+  const savedDishIds = useMemo(
+    () => new Set(savedDishes.map((item) => item.id)),
+    [savedDishes],
+  );
+
+  // Observe optional Google Sign-In, merge local restaurants & dishes, and sync /users/{uid} profile
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      if (!active) return;
+      setIsAuthChecked(true);
+      if (isVerifiedGoogleUser(user)) {
+        setGoogleUser(user);
+        setAuthError(null);
+        setFirstSavePromptName(null);
+        setIsSyncingSaved(true);
+        void Promise.all([
+          mergeLocalAndCloudSaved(user.uid, savedRestaurantsRef.current),
+          mergeLocalAndCloudSavedDishes(user.uid, savedDishesRef.current),
+        ])
+          .then(([mergedRestaurants, mergedDishes]) => {
+            if (!active) return;
+            setSavedRestaurants(mergedRestaurants);
+            setSavedDishes(mergedDishes);
+            void upsertUserProfile(
+              user,
+              mergedRestaurants.length,
+              mergedDishes.length,
+            );
+          })
+          .finally(() => {
+            if (active) setIsSyncingSaved(false);
+          });
+      } else {
+        setGoogleUser(null);
+        setIsAdminModalOpen(false);
+        setIsSyncingSaved(false);
+      }
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
 
   // Zero-API-call instant client-side re-filtering whenever diet or allergens change on a tagged restaurant menu
   useEffect(() => {
@@ -206,6 +356,7 @@ export default function App() {
         cuisineVal?: string;
         branch?: SelectedBranch | null;
         forceRefresh?: boolean;
+        skipSafetyCheck?: boolean;
       },
     ) => {
       if (isLoading) return;
@@ -264,6 +415,13 @@ export default function App() {
       }
       if (modeToRun === 'restaurant' && !targetRestaurant) {
         setErrorMsg('Please enter a restaurant name.');
+        return;
+      }
+
+      // Option B: One-time mandatory kitchen safety acknowledgment before first search result
+      if (!safetyAcknowledgedRef.current && !overrides?.skipSafetyCheck) {
+        pendingSearchRef.current = { mode: modeToRun, overrides };
+        setIsSafetyGateOpen(true);
         return;
       }
 
@@ -528,13 +686,197 @@ export default function App() {
     });
   };
 
-  const handleToggleDish = (dish: SelectedDish) => {
-    setSelectedDishes((prev) => {
-      const exists = prev.some((d) => d.id === dish.id);
-      if (exists) {
-        return prev.filter((d) => d.id !== dish.id);
+  const handleAcknowledgeSafety = () => {
+    safetyAcknowledgedRef.current = true;
+    writeStorageFlag(SAFETY_ACK_KEY);
+    setIsSafetyGateOpen(false);
+    const pending = pendingSearchRef.current;
+    pendingSearchRef.current = null;
+    if (pending) {
+      void runSearch(pending.mode, {
+        ...pending.overrides,
+        skipSafetyCheck: true,
+      });
+    }
+  };
+
+  const handleSignInWithGoogle = async () => {
+    if (isAuthBusy) return;
+    setIsAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signInWithGoogle();
+    } catch (error) {
+      const code = (error as { code?: string })?.code || '';
+      if (
+        code !== 'auth/popup-closed-by-user' &&
+        code !== 'auth/cancelled-popup-request'
+      ) {
+        setAuthError(
+          code === 'auth/popup-blocked'
+            ? 'Popup was blocked by your browser. Please allow popups for this site and try again.'
+            : 'Google Sign-In could not be completed. Your restaurants and dishes remain safely saved on this browser.',
+        );
       }
-      return [...prev, dish];
+    } finally {
+      setIsAuthBusy(false);
+    }
+  };
+
+  const handleSignOutToGuest = async () => {
+    if (isAuthBusy) return;
+    setIsAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signOutToGuest();
+    } catch {
+      setAuthError('Unable to sign out right now. Please try again.');
+    } finally {
+      setIsAuthBusy(false);
+    }
+  };
+
+  const handleDismissWelcomeModal = () => {
+    setWelcomeDismissed(true);
+    writeStorageFlag(WELCOME_MODAL_KEY);
+  };
+
+  const handleDismissFirstSavePrompt = () => {
+    setFirstSavePromptName(null);
+    writeStorageFlag(FIRST_SAVE_PROMPT_KEY);
+  };
+
+  const handleToggleSaveRestaurant = (candidate: SaveRestaurantCandidate) => {
+    const alreadySaved = savedRestaurantsRef.current.some(
+      (item) => item.id === candidate.id,
+    );
+
+    if (alreadySaved) {
+      const next = savedRestaurantsRef.current.filter(
+        (item) => item.id !== candidate.id,
+      );
+      setSavedRestaurants(next);
+      saveLocalSavedRestaurants(next);
+      if (googleUser) {
+        void deleteCloudSavedRestaurant(googleUser.uid, candidate.id);
+        void upsertUserProfile(googleUser, next.length, savedDishesRef.current.length);
+      }
+    } else {
+      const newEntry: SavedRestaurant = {
+        ...candidate,
+        savedAtMs: Date.now(),
+      };
+      const next = [newEntry, ...savedRestaurantsRef.current].slice(0, 100);
+      setSavedRestaurants(next);
+      saveLocalSavedRestaurants(next);
+      if (googleUser) {
+        void upsertCloudSavedRestaurant(googleUser.uid, newEntry);
+        void upsertUserProfile(googleUser, next.length, savedDishesRef.current.length);
+      } else if (!readStorageFlag(FIRST_SAVE_PROMPT_KEY)) {
+        writeStorageFlag(FIRST_SAVE_PROMPT_KEY);
+        setFirstSavePromptName(candidate.restaurantName);
+      }
+    }
+  };
+
+  const handleRemoveSavedRestaurant = (id: string) => {
+    const next = savedRestaurantsRef.current.filter((item) => item.id !== id);
+    setSavedRestaurants(next);
+    saveLocalSavedRestaurants(next);
+    if (googleUser) {
+      void deleteCloudSavedRestaurant(googleUser.uid, id);
+      void upsertUserProfile(googleUser, next.length, savedDishesRef.current.length);
+    }
+  };
+
+  const handleToggleSaveDish = (candidate: SaveDishCandidate) => {
+    const alreadySaved = savedDishesRef.current.some(
+      (item) => item.id === candidate.id,
+    );
+
+    if (alreadySaved) {
+      const next = savedDishesRef.current.filter(
+        (item) => item.id !== candidate.id,
+      );
+      setSavedDishes(next);
+      saveLocalSavedDishes(next);
+      if (googleUser) {
+        void deleteCloudSavedDish(googleUser.uid, candidate.id);
+        void upsertUserProfile(googleUser, savedRestaurantsRef.current.length, next.length);
+      }
+    } else {
+      const newEntry: SavedDish = {
+        ...candidate,
+        savedAtMs: Date.now(),
+      };
+      const next = [newEntry, ...savedDishesRef.current].slice(0, 200);
+      setSavedDishes(next);
+      saveLocalSavedDishes(next);
+      if (googleUser) {
+        void upsertCloudSavedDish(googleUser.uid, newEntry);
+        void upsertUserProfile(googleUser, savedRestaurantsRef.current.length, next.length);
+      } else if (!readStorageFlag(FIRST_SAVE_PROMPT_KEY)) {
+        writeStorageFlag(FIRST_SAVE_PROMPT_KEY);
+        setFirstSavePromptName(candidate.dishName);
+      }
+    }
+  };
+
+  const handleRemoveSavedDish = (id: string) => {
+    const next = savedDishesRef.current.filter((item) => item.id !== id);
+    setSavedDishes(next);
+    saveLocalSavedDishes(next);
+    if (googleUser) {
+      void deleteCloudSavedDish(googleUser.uid, id);
+      void upsertUserProfile(googleUser, savedRestaurantsRef.current.length, next.length);
+    }
+  };
+
+  const handleInspectSavedRestaurant = (saved: SavedRestaurant) => {
+    setIsSavedDrawerOpen(false);
+    setActiveMode('restaurant');
+    setRestaurantName(saved.restaurantName);
+    const areaLabel = saved.city || saved.address;
+    setManualAreaCity(areaLabel);
+
+    const branch: SelectedBranch | null = saved.placeId
+      ? {
+          placeId: saved.placeId,
+          name: saved.restaurantName,
+          formattedAddress: saved.address || areaLabel,
+        }
+      : null;
+
+    setSelectedBranch(branch);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    void runSearch('restaurant', {
+      restaurant: saved.restaurantName,
+      cityVal: areaLabel,
+      branch,
+    });
+  };
+
+  const handleInspectSavedDish = (dish: SavedDish) => {
+    setIsSavedDrawerOpen(false);
+    setActiveMode('restaurant');
+    setRestaurantName(dish.restaurantName);
+    const areaLabel = dish.city || dish.restaurantAddress;
+    setManualAreaCity(areaLabel);
+
+    const branch: SelectedBranch | null = dish.placeId
+      ? {
+          placeId: dish.placeId,
+          name: dish.restaurantName,
+          formattedAddress: dish.restaurantAddress || areaLabel,
+        }
+      : null;
+
+    setSelectedBranch(branch);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    void runSearch('restaurant', {
+      restaurant: dish.restaurantName,
+      cityVal: areaLabel,
+      branch,
     });
   };
 
@@ -564,8 +906,22 @@ export default function App() {
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
         onOpenRules={() => setIsRulesModalOpen(true)}
-        onOpenOrderModal={() => setIsOrderModalOpen(true)}
-        selectedCount={selectedDishes.length}
+        totalSavedCount={savedRestaurants.length + savedDishes.length}
+        onOpenSaved={() => {
+          setSavedDrawerTab(
+            savedRestaurants.length === 0 && savedDishes.length > 0
+              ? 'dishes'
+              : 'restaurants',
+          );
+          setIsSavedDrawerOpen(true);
+        }}
+        googleUserEmail={googleUser?.email ?? null}
+        googleUserName={googleUser?.displayName ?? null}
+        isAuthBusy={isAuthBusy}
+        onSignIn={() => void handleSignInWithGoogle()}
+        onSignOut={() => void handleSignOutToGuest()}
+        isAdmin={isAdmin}
+        onOpenAdmin={() => setIsAdminModalOpen(true)}
       />
 
       <DietProfileBar
@@ -685,36 +1041,21 @@ export default function App() {
         {!isLoading && result ? (
           <ResultViews
             result={result}
-            selectedDishes={selectedDishes}
-            onToggleDish={handleToggleDish}
+            savedDishIds={savedDishIds}
+            savedDishCount={savedDishes.length}
+            onToggleSaveDish={handleToggleSaveDish}
             onInspectRestaurant={handleInspectRestaurant}
-            onOpenOrderModal={() => setIsOrderModalOpen(true)}
+            onOpenSavedDishes={() => {
+              setSavedDrawerTab('dishes');
+              setIsSavedDrawerOpen(true);
+            }}
             onRefreshLiveMenu={handleRefreshLiveMenu}
             cacheSaveState={cacheSaveState}
+            savedRestaurantIds={savedRestaurantIds}
+            onToggleSaveRestaurant={handleToggleSaveRestaurant}
           />
         ) : null}
       </main>
-
-      {/* Bottom Selection Bar when 1+ dishes selected */}
-      {selectedDishes.length > 0 ? (
-        <div className="sticky bottom-0 z-20 bg-white/95 backdrop-blur-md border-t border-[#DCE2DD] py-3 px-4 sm:px-6">
-          <div className="max-w-6xl mx-auto flex items-center justify-between gap-4">
-            <p className="text-xs sm:text-sm text-[#3C4A42]">
-              <strong className="font-semibold text-[#141B17] tabular-nums">
-                {selectedDishes.length}
-              </strong>{' '}
-              dish{selectedDishes.length === 1 ? '' : 'es'} ready for your Pre-Order Safety Gate
-            </p>
-            <button
-              type="button"
-              onClick={() => setIsOrderModalOpen(true)}
-              className="px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#14532D] hover:bg-[#114224] rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Select Dishes to Order ({selectedDishes.length})
-            </button>
-          </div>
-        </div>
-      ) : null}
 
       <footer className="border-t border-[#E4E7E4] bg-white py-5 px-4 sm:px-6 mt-auto">
         <div className="max-w-6xl mx-auto flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs text-[#55635B]">
@@ -725,22 +1066,105 @@ export default function App() {
         </div>
       </footer>
 
-      <PreOrderSafetyModal
-        isOpen={isOrderModalOpen}
-        onClose={() => setIsOrderModalOpen(false)}
-        profile={profile}
-        selectedDishes={selectedDishes}
-        onRemoveDish={(id) =>
-          setSelectedDishes((prev) => prev.filter((d) => d.id !== id))
-        }
-        onClearAll={() => setSelectedDishes([])}
-      />
-
       <DietaryRulesModal
         isOpen={isRulesModalOpen}
         onClose={() => setIsRulesModalOpen(false)}
         profile={profile}
       />
+
+      <SafetyAcknowledgmentModal
+        isOpen={isSafetyGateOpen}
+        onCancel={() => {
+          pendingSearchRef.current = null;
+          setIsSafetyGateOpen(false);
+        }}
+        onAcknowledge={handleAcknowledgeSafety}
+      />
+
+      <SavedRestaurantsDrawer
+        isOpen={isSavedDrawerOpen}
+        initialTab={savedDrawerTab}
+        onClose={() => setIsSavedDrawerOpen(false)}
+        savedRestaurants={savedRestaurants}
+        savedDishes={savedDishes}
+        onInspectSaved={handleInspectSavedRestaurant}
+        onInspectSavedDish={handleInspectSavedDish}
+        onRemoveSaved={handleRemoveSavedRestaurant}
+        onRemoveSavedDish={handleRemoveSavedDish}
+        googleUserEmail={googleUser?.email ?? null}
+        googleUserName={googleUser?.displayName ?? null}
+        isAuthBusy={isAuthBusy}
+        isSyncing={isSyncingSaved}
+        authError={authError}
+        onSignIn={() => void handleSignInWithGoogle()}
+        onSignOut={() => void handleSignOutToGuest()}
+      />
+
+      {isAdmin && googleUser?.email ? (
+        <AdminInsightsModal
+          isOpen={isAdminModalOpen}
+          onClose={() => setIsAdminModalOpen(false)}
+          adminEmail={googleUser.email}
+        />
+      ) : null}
+
+      <WelcomeSyncModal
+        isOpen={isAuthChecked && !googleUser && !welcomeDismissed}
+        isAuthBusy={isAuthBusy}
+        authError={authError}
+        onSignIn={() => void handleSignInWithGoogle()}
+        onContinueGuest={handleDismissWelcomeModal}
+      />
+
+      {/* Gentle First-Time Save Prompt for Guest Users */}
+      {!googleUser && firstSavePromptName ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed right-4 bottom-5 z-40 w-[calc(100%-2rem)] max-w-sm bg-white border border-[#B8D4BE] rounded-xl shadow-xl p-4 space-y-3"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="w-7 h-7 rounded-lg bg-[#F3F8F4] border border-[#B8D4BE] flex items-center justify-center shrink-0 mt-0.5">
+                <Bookmark className="w-3.5 h-3.5 fill-[#14532D] text-[#14532D]" aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-[#141B17] leading-snug">
+                  Saved &ldquo;{firstSavePromptName}&rdquo; on this device
+                </p>
+                <p className="text-xs text-[#4A554E] mt-1 leading-relaxed">
+                  Want to sign in with Google to sync your saved restaurants &amp; dishes across phone &amp; computer, or keep them on this device?
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleDismissFirstSavePrompt}
+              aria-label="Dismiss save sync prompt"
+              className="p-1 text-[#78857D] hover:text-[#141B17] rounded-md cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+          <div className="flex items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => void handleSignInWithGoogle()}
+              disabled={isAuthBusy}
+              className="flex-1 px-3 py-1.5 text-xs font-semibold text-white bg-[#14532D] hover:bg-[#114224] rounded-lg cursor-pointer disabled:opacity-50 transition-colors"
+            >
+              {isAuthBusy ? 'Signing in…' : 'Sign in to Sync'}
+            </button>
+            <button
+              type="button"
+              onClick={handleDismissFirstSavePrompt}
+              className="px-3 py-1.5 text-xs font-medium text-[#3C4A42] bg-[#FAFBF9] border border-[#D4DCD5] hover:border-[#14532D] rounded-lg whitespace-nowrap cursor-pointer transition-colors"
+            >
+              Keep on this device
+            </button>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 

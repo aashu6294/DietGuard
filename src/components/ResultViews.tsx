@@ -2,21 +2,24 @@ import {
   AlertTriangle,
   ArrowRight,
   Ban,
-  Check,
+  Bookmark,
   CheckCircle2,
   Database,
   ExternalLink,
+  Heart,
   MapPin,
-  Plus,
   RefreshCw,
   SlidersHorizontal,
 } from 'lucide-react';
+import { buildSavedDishId } from '../lib/savedDishes';
+import { buildSavedRestaurantId } from '../lib/savedRestaurants';
 import type {
   CityExploreResponse,
   FoodSearchResponse,
   GroundingLink,
   RestaurantSearchResponse,
-  SelectedDish,
+  SavedDish,
+  SavedRestaurant,
 } from '../types';
 
 type SearchResult =
@@ -24,14 +27,38 @@ type SearchResult =
   | RestaurantSearchResponse
   | CityExploreResponse;
 
+export type SaveRestaurantCandidate = Omit<SavedRestaurant, 'savedAtMs'>;
+export type SaveDishCandidate = Omit<SavedDish, 'savedAtMs'>;
+
 interface ResultViewsProps {
   result: SearchResult;
-  selectedDishes: SelectedDish[];
-  onToggleDish: (dish: SelectedDish) => void;
+  savedDishIds: Set<string>;
+  savedDishCount: number;
+  onToggleSaveDish: (dish: SaveDishCandidate) => void;
   onInspectRestaurant: (restaurantName: string, city: string) => void;
-  onOpenOrderModal: () => void;
+  onOpenSavedDishes: () => void;
   onRefreshLiveMenu?: () => void;
   cacheSaveState?: 'idle' | 'saved';
+  savedRestaurantIds: Set<string>;
+  onToggleSaveRestaurant: (item: SaveRestaurantCandidate) => void;
+}
+
+function KitchenSafetyReminderStrip() {
+  return (
+    <div
+      role="note"
+      className="px-4 py-2.5 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] flex items-start sm:items-center gap-2 text-xs text-[#78350F]"
+    >
+      <AlertTriangle
+        className="w-4 h-4 text-[#B45309] shrink-0 mt-0.5 sm:mt-0"
+        aria-hidden="true"
+      />
+      <span>
+        <strong className="font-semibold text-[#92400E]">Kitchen safety reminder:</strong>{' '}
+        Menu info is a guide—always verify shared fryers, utensils, and recipe changes directly with your server before ordering.
+      </span>
+    </div>
+  );
 }
 
 function GroundingSourcesBar({ links }: { links: GroundingLink[] }) {
@@ -105,18 +132,21 @@ function GroundingSourcesBar({ links }: { links: GroundingLink[] }) {
 
 export function ResultViews({
   result,
-  selectedDishes,
-  onToggleDish,
+  savedDishIds,
+  savedDishCount,
+  onToggleSaveDish,
   onInspectRestaurant,
-  onOpenOrderModal,
+  onOpenSavedDishes,
   onRefreshLiveMenu,
   cacheSaveState = 'idle',
+  savedRestaurantIds,
+  onToggleSaveRestaurant,
 }: ResultViewsProps) {
-  const isDishSelected = (id: string) => selectedDishes.some((d) => d.id === id);
-
   if (result.mode === 'food') {
     return (
-      <div className="space-y-6">
+      <div className="space-y-5">
+        <KitchenSafetyReminderStrip />
+
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>
             <h2 className="font-serif text-xl sm:text-2xl font-semibold text-[#141B17]">
@@ -124,13 +154,16 @@ export function ResultViews({
             </h2>
             <p className="text-sm text-[#4A554E] mt-1 max-w-3xl">{result.summary}</p>
           </div>
-          <button
-            type="button"
-            onClick={onOpenOrderModal}
-            className="self-start sm:self-auto px-4 py-2 text-xs sm:text-sm font-semibold text-[#14532D] bg-[#F3F8F4] border border-[#B8D4BE] hover:bg-[#E7F2EA] rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Review Kitchen Card ({selectedDishes.length})
-          </button>
+          {savedDishCount > 0 ? (
+            <button
+              type="button"
+              onClick={onOpenSavedDishes}
+              className="self-start sm:self-auto inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-[#14532D] bg-[#F3F8F4] border border-[#B8D4BE] hover:bg-[#E7F2EA] rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Heart className="w-3.5 h-3.5 fill-[#14532D]" aria-hidden="true" />
+              <span>Saved Dishes ({savedDishCount})</span>
+            </button>
+          ) : null}
         </div>
 
         {result.restaurants.length === 0 ? (
@@ -145,7 +178,12 @@ export function ResultViews({
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
             {result.restaurants.map((item) => {
-              const selected = isDishSelected(item.id);
+              const dishSaveId = buildSavedDishId(
+                item.restaurantName,
+                item.dishName,
+                result.city || item.address,
+              );
+              const dishSaved = savedDishIds.has(dishSaveId);
               const isSafe = item.safetyStatus === 'safe';
               return (
                 <article
@@ -221,46 +259,79 @@ export function ResultViews({
                     </div>
                   </div>
 
-                  <div className="pt-3 border-t border-[#EDF0ED] flex items-center justify-between gap-3">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onInspectRestaurant(item.restaurantName, result.city)
-                      }
-                      className="text-xs font-medium text-[#3C4A42] hover:text-[#14532D] hover:underline cursor-pointer whitespace-nowrap"
-                    >
-                      View full menu details
-                    </button>
+                  <div className="pt-3 border-t border-[#EDF0ED] flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onInspectRestaurant(item.restaurantName, result.city)
+                        }
+                        className="text-xs font-medium text-[#3C4A42] hover:text-[#14532D] hover:underline cursor-pointer whitespace-nowrap"
+                      >
+                        View full menu details
+                      </button>
+
+                      {(() => {
+                        const saveId = buildSavedRestaurantId(
+                          item.restaurantName,
+                          result.city || item.address,
+                        );
+                        const isSaved = savedRestaurantIds.has(saveId);
+                        return (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onToggleSaveRestaurant({
+                                id: saveId,
+                                restaurantName: item.restaurantName,
+                                address: item.address || result.city,
+                                cuisine: item.cuisine || 'Restaurant',
+                                city: result.city,
+                                mapsUrl: item.mapsUrl,
+                              })
+                            }
+                            aria-pressed={isSaved}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                              isSaved
+                                ? 'bg-[#F3F8F4] border-[#B8D4BE] text-[#14532D]'
+                                : 'bg-white border-[#D4DCD5] text-[#4A554E] hover:border-[#14532D] hover:text-[#14532D]'
+                            }`}
+                          >
+                            <Bookmark
+                              className={`w-3.5 h-3.5 ${isSaved ? 'fill-[#14532D]' : ''}`}
+                              aria-hidden="true"
+                            />
+                            <span>{isSaved ? 'Saved' : 'Save'}</span>
+                          </button>
+                        );
+                      })()}
+                    </div>
 
                     <button
                       type="button"
                       onClick={() =>
-                        onToggleDish({
-                          id: item.id,
+                        onToggleSaveDish({
+                          id: dishSaveId,
                           restaurantName: item.restaurantName,
-                          restaurantAddress: item.address,
+                          restaurantAddress: item.address || result.city,
+                          city: result.city,
                           dishName: item.dishName,
                           safetyStatus: item.safetyStatus,
-                          modificationNote: item.requiredModifications,
+                          modificationNote: item.requiredModifications || '',
                         })
                       }
-                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                        selected
+                      aria-pressed={dishSaved}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        dishSaved
                           ? 'bg-[#14532D] text-white'
                           : 'bg-[#FAFBF9] border border-[#D4DCD5] text-[#141B17] hover:border-[#14532D] hover:text-[#14532D]'
                       }`}
                     >
-                      {selected ? (
-                        <>
-                          <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>Selected for Order</span>
-                        </>
-                      ) : (
-                        <>
-                          <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>Select Dish</span>
-                        </>
-                      )}
+                      <Heart
+                        className={`w-3.5 h-3.5 ${dishSaved ? 'fill-white' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>{dishSaved ? 'Dish Saved' : 'Save Dish'}</span>
                     </button>
                   </div>
                 </article>
@@ -276,7 +347,9 @@ export function ResultViews({
 
   if (result.mode === 'restaurant') {
     return (
-      <div className="space-y-6">
+      <div className="space-y-5">
+        <KitchenSafetyReminderStrip />
+
         {/* Restaurant Header Summary */}
         <section className="bg-white border border-[#DCE2DD] rounded-xl p-5 sm:p-6">
           <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
@@ -341,22 +414,61 @@ export function ResultViews({
                 <span>
                   <strong className="font-semibold text-[#141B17]">Fresh menu details</strong>
                   {cacheSaveState === 'saved'
-                    ? ' · Saved to shared cache for 20 days'
+                    ? ' · Saved to shared cache for 29 days'
                     : ' · Switch diets or allergens above for instant re-filtering'}
                 </span>
               )}
             </div>
 
-            {onRefreshLiveMenu ? (
-              <button
-                type="button"
-                onClick={onRefreshLiveMenu}
-                className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#3C4A42] bg-[#FAFBF9] border border-[#D4DCD5] hover:border-[#14532D] hover:text-[#14532D] rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-              >
-                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Refresh Live Menu</span>
-              </button>
-            ) : null}
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {(() => {
+                const saveId = buildSavedRestaurantId(
+                  result.restaurant.name,
+                  result.restaurant.address,
+                  result.taggedMenu?.placeId,
+                );
+                const isSaved = savedRestaurantIds.has(saveId);
+                return (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onToggleSaveRestaurant({
+                        id: saveId,
+                        restaurantName: result.restaurant.name,
+                        address: result.restaurant.address,
+                        cuisine: result.restaurant.cuisine || 'Restaurant',
+                        city: result.restaurant.address,
+                        placeId: result.taggedMenu?.placeId,
+                        mapsUrl: result.restaurant.mapsUrl,
+                      })
+                    }
+                    aria-pressed={isSaved}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                      isSaved
+                        ? 'bg-[#14532D] border-[#14532D] text-white hover:bg-[#114224]'
+                        : 'bg-white border-[#B8D4BE] text-[#14532D] hover:bg-[#F3F8F4]'
+                    }`}
+                  >
+                    <Bookmark
+                      className={`w-3.5 h-3.5 ${isSaved ? 'fill-white' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{isSaved ? 'Saved Restaurant' : 'Save Restaurant'}</span>
+                  </button>
+                );
+              })()}
+
+              {onRefreshLiveMenu ? (
+                <button
+                  type="button"
+                  onClick={onRefreshLiveMenu}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#3C4A42] bg-[#FAFBF9] border border-[#D4DCD5] hover:border-[#14532D] hover:text-[#14532D] rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Refresh Live Menu</span>
+                </button>
+              ) : null}
+            </div>
           </div>
         </section>
 
@@ -380,7 +492,12 @@ export function ResultViews({
                 </p>
               ) : (
                 result.readyToOrder.map((dish) => {
-                  const selected = isDishSelected(dish.id);
+                  const dishSaveId = buildSavedDishId(
+                    result.restaurant.name,
+                    dish.dishName,
+                    result.restaurant.address,
+                  );
+                  const dishSaved = savedDishIds.has(dishSaveId);
                   return (
                     <div key={dish.id} className="p-4 space-y-2">
                       <div className="flex items-start justify-between gap-2">
@@ -393,32 +510,29 @@ export function ResultViews({
                         <button
                           type="button"
                           onClick={() =>
-                            onToggleDish({
-                              id: dish.id,
+                            onToggleSaveDish({
+                              id: dishSaveId,
                               restaurantName: result.restaurant.name,
                               restaurantAddress: result.restaurant.address,
+                              city: result.restaurant.address,
                               dishName: dish.dishName,
                               safetyStatus: 'safe',
                               modificationNote: '',
+                              placeId: result.taggedMenu?.placeId,
                             })
                           }
+                          aria-pressed={dishSaved}
                           className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                            selected
+                            dishSaved
                               ? 'bg-[#14532D] text-white'
                               : 'bg-[#F3F8F4] text-[#14532D] hover:bg-[#E4F0E6]'
                           }`}
                         >
-                          {selected ? (
-                            <>
-                              <Check className="w-3 h-3" aria-hidden="true" />
-                              Selected
-                            </>
-                          ) : (
-                            <>
-                              <Plus className="w-3 h-3" aria-hidden="true" />
-                              Select
-                            </>
-                          )}
+                          <Heart
+                            className={`w-3 h-3 ${dishSaved ? 'fill-white' : ''}`}
+                            aria-hidden="true"
+                          />
+                          <span>{dishSaved ? 'Saved' : 'Save Dish'}</span>
                         </button>
                       </div>
                       {dish.description ? (
@@ -450,7 +564,12 @@ export function ResultViews({
                 </p>
               ) : (
                 result.orderWithTweaks.map((dish) => {
-                  const selected = isDishSelected(dish.id);
+                  const dishSaveId = buildSavedDishId(
+                    result.restaurant.name,
+                    dish.dishName,
+                    result.restaurant.address,
+                  );
+                  const dishSaved = savedDishIds.has(dishSaveId);
                   return (
                     <div key={dish.id} className="p-4 space-y-2">
                       <div className="flex items-start justify-between gap-2">
@@ -463,32 +582,29 @@ export function ResultViews({
                         <button
                           type="button"
                           onClick={() =>
-                            onToggleDish({
-                              id: dish.id,
+                            onToggleSaveDish({
+                              id: dishSaveId,
                               restaurantName: result.restaurant.name,
                               restaurantAddress: result.restaurant.address,
+                              city: result.restaurant.address,
                               dishName: dish.dishName,
                               safetyStatus: 'modifiable',
                               modificationNote: dish.modificationRequired || '',
+                              placeId: result.taggedMenu?.placeId,
                             })
                           }
+                          aria-pressed={dishSaved}
                           className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                            selected
+                            dishSaved
                               ? 'bg-[#14532D] text-white'
                               : 'bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] hover:bg-[#FEF3C7]'
                           }`}
                         >
-                          {selected ? (
-                            <>
-                              <Check className="w-3 h-3" aria-hidden="true" />
-                              Selected
-                            </>
-                          ) : (
-                            <>
-                              <Plus className="w-3 h-3" aria-hidden="true" />
-                              Select
-                            </>
-                          )}
+                          <Heart
+                            className={`w-3 h-3 ${dishSaved ? 'fill-white' : ''}`}
+                            aria-hidden="true"
+                          />
+                          <span>{dishSaved ? 'Saved' : 'Save Dish'}</span>
                         </button>
                       </div>
                       {dish.description ? (
@@ -552,7 +668,9 @@ export function ResultViews({
 
   // Mode 3: Explore by City (Compact grid with Ready / Tweaks / Avoid counts)
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
+      <KitchenSafetyReminderStrip />
+
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div>
           <h2 className="font-serif text-xl sm:text-2xl font-semibold text-[#141B17]">
@@ -624,16 +742,58 @@ export function ResultViews({
                     <p className="text-xs text-[#55635B] mt-0.5">{rest.cuisine}</p>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onInspectRestaurant(rest.restaurantName, result.city)
-                    }
-                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#14532D] bg-[#F3F8F4] border border-[#B8D4BE] hover:bg-[#E7F2EA] rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                  >
-                    <span>View Menu Details</span>
-                    <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {(() => {
+                      const saveId = buildSavedRestaurantId(
+                        rest.restaurantName,
+                        result.city || rest.address,
+                      );
+                      const isSaved = savedRestaurantIds.has(saveId);
+                      return (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onToggleSaveRestaurant({
+                              id: saveId,
+                              restaurantName: rest.restaurantName,
+                              address: rest.address || result.city,
+                              cuisine: rest.cuisine || 'Restaurant',
+                              city: result.city,
+                              mapsUrl: rest.mapsUrl,
+                            })
+                          }
+                          aria-pressed={isSaved}
+                          aria-label={
+                            isSaved
+                              ? `Remove ${rest.restaurantName} from saved`
+                              : `Save ${rest.restaurantName}`
+                          }
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                            isSaved
+                              ? 'bg-[#14532D] border-[#14532D] text-white'
+                              : 'bg-white border-[#D4DCD5] text-[#4A554E] hover:border-[#14532D] hover:text-[#14532D]'
+                          }`}
+                        >
+                          <Bookmark
+                            className={`w-3.5 h-3.5 ${isSaved ? 'fill-white' : ''}`}
+                            aria-hidden="true"
+                          />
+                          <span>{isSaved ? 'Saved' : 'Save'}</span>
+                        </button>
+                      );
+                    })()}
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onInspectRestaurant(rest.restaurantName, result.city)
+                      }
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#14532D] bg-[#F3F8F4] border border-[#B8D4BE] hover:bg-[#E7F2EA] rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                    >
+                      <span>View Menu Details</span>
+                      <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#4A554E]">

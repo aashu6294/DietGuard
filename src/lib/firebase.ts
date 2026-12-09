@@ -1,5 +1,12 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, signInAnonymously, type User } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInAnonymously,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -7,6 +14,8 @@ const app = initializeApp(firebaseConfig);
 
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export enum OperationType {
   CREATE = 'create',
@@ -64,6 +73,19 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+export const ADMIN_EMAIL = 'aasutoshmehta6294@gmail.com';
+
+export function isVerifiedGoogleUser(user: User | null | undefined): user is User {
+  return Boolean(user && !user.isAnonymous && user.emailVerified);
+}
+
+export function isAdminUser(user: User | null | undefined): boolean {
+  return Boolean(
+    isVerifiedGoogleUser(user) &&
+      user.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase(),
+  );
+}
+
 let pendingAnonSignIn: Promise<User | null> | null = null;
 
 export async function ensureAnonymousSession(): Promise<User | null> {
@@ -85,6 +107,16 @@ export async function ensureAnonymousSession(): Promise<User | null> {
       });
   }
   return pendingAnonSignIn;
+}
+
+export async function signInWithGoogle(): Promise<User> {
+  const result = await signInWithPopup(auth, googleProvider);
+  return result.user;
+}
+
+export async function signOutToGuest(): Promise<void> {
+  await signOut(auth);
+  void ensureAnonymousSession();
 }
 
 async function testConnection() {

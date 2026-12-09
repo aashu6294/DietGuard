@@ -959,7 +959,7 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
         placeId: selectedBranch?.placeId,
         mapsUrl: mapsLinks[0]?.uri,
         dishes: normalizedDishes,
-        expiresAtMs: Math.floor(Date.now() + 20 * 24 * 60 * 60 * 1000),
+        expiresAtMs: Math.floor(Date.now() + 29 * 24 * 60 * 60 * 1000),
         updatedAtMs: Date.now(),
       };
 

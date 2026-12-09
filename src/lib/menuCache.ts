@@ -10,8 +10,8 @@ import type { CachedRestaurantMenu } from '../types';
 import { db, ensureAnonymousSession, handleFirestoreError, OperationType } from './firebase';
 import { normalizeTaggedDishes } from './dietEvaluator';
 
-// 20 days in ms — stays safely beneath the 21-day (1814400000 ms) server-side rule ceiling even with minor client clock skew
-const CACHE_TTL_MS = 20 * 24 * 60 * 60 * 1000;
+// 29 days in ms — stays safely beneath the 30-day (2592000000 ms) server-side rule ceiling (Google Maps ToS max)
+const CACHE_TTL_MS = 29 * 24 * 60 * 60 * 1000;
 const COLLECTION = 'restaurantMenus';
 
 function isValidMenuId(id: string): boolean {
