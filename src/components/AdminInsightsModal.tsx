@@ -1,22 +1,34 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
   Bookmark,
   ChevronDown,
   ChevronUp,
+  Database,
   ExternalLink,
   Heart,
+  MapPin,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   TrendingUp,
+  User,
   Users,
   X,
 } from 'lucide-react';
+import { fetchAdminSearchLogs } from '../lib/searchLogs';
 import {
   fetchAdminInsights,
   fetchAdminUserSavedDishes,
   fetchAdminUserSavedList,
 } from '../lib/userProfiles';
-import type { AdminInsightsSummary } from '../types';
+import {
+  DIET_DEFINITIONS,
+  type AdminInsightsSummary,
+  type AdminSearchActivitySummary,
+  type DietType,
+  type SearchMode,
+} from '../types';
 
 interface AdminInsightsModalProps {
   isOpen: boolean;
@@ -24,33 +36,65 @@ interface AdminInsightsModalProps {
   adminEmail: string;
 }
 
+const MODE_LABELS: Record<SearchMode, string> = {
+  food: 'Find Dish',
+  restaurant: 'Menu Details',
+  city: 'Explore City',
+};
+
+const DIET_ORDER: DietType[] = [
+  'jain',
+  'swaminarayan',
+  'lacto-vegetarian',
+  'lacto-ovo-vegetarian',
+];
+
 export function AdminInsightsModal({
   isOpen,
   onClose,
   adminEmail,
 }: AdminInsightsModalProps) {
-  const [tab, setTab] = useState<'top' | 'users'>('users');
+  const [tab, setTab] = useState<'users' | 'top' | 'activity'>('users');
   const [summary, setSummary] = useState<AdminInsightsSummary | null>(null);
+  const [searchSummary, setSearchSummary] =
+    useState<AdminSearchActivitySummary | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [searchErrorMsg, setSearchErrorMsg] = useState<string | null>(null);
   const [expandedUid, setExpandedUid] = useState<string | null>(null);
   const [loadingUid, setLoadingUid] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
     setIsLoading(true);
     setErrorMsg(null);
-    try {
-      const data = await fetchAdminInsights();
-      setSummary(data);
-    } catch (err) {
+    setSearchErrorMsg(null);
+
+    const [insightsRes, searchLogsRes] = await Promise.allSettled([
+      fetchAdminInsights(),
+      fetchAdminSearchLogs(),
+    ]);
+
+    if (insightsRes.status === 'fulfilled') {
+      setSummary(insightsRes.value);
+    } else {
       setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Unable to load admin insights right now.',
+        insightsRes.reason instanceof Error
+          ? insightsRes.reason.message
+          : 'Unable to load admin user insights right now.',
       );
-    } finally {
-      setIsLoading(false);
     }
+
+    if (searchLogsRes.status === 'fulfilled') {
+      setSearchSummary(searchLogsRes.value);
+    } else {
+      setSearchErrorMsg(
+        searchLogsRes.reason instanceof Error
+          ? searchLogsRes.reason.message
+          : 'Unable to load search activity right now.',
+      );
+    }
+
+    setIsLoading(false);
   }, []);
 
   useEffect(() => {
@@ -104,6 +148,11 @@ export function AdminInsightsModal({
 
   if (!isOpen) return null;
 
+  const cacheHitRate =
+    searchSummary && searchSummary.totalLogs > 0
+      ? Math.round((searchSummary.cacheHits / searchSummary.totalLogs) * 100)
+      : 0;
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#141B17]/55 backdrop-blur-xs"
@@ -114,7 +163,7 @@ export function AdminInsightsModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-white w-full max-w-3xl max-h-[88vh] rounded-2xl border border-[#DCE2DD] shadow-2xl flex flex-col overflow-hidden">
+      <div className="bg-white w-full max-w-4xl max-h-[88vh] rounded-2xl border border-[#DCE2DD] shadow-2xl flex flex-col overflow-hidden">
         {/* Header */}
         <div className="px-6 py-4 border-b border-[#E4E7E4] flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
@@ -159,7 +208,7 @@ export function AdminInsightsModal({
         </div>
 
         {/* Metrics Strip */}
-        <div className="px-6 py-4 bg-[#F9FAF8] border-b border-[#E4E7E4] grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
+        <div className="px-6 py-4 bg-[#F9FAF8] border-b border-[#E4E7E4] grid grid-cols-2 sm:grid-cols-5 gap-3 tabular-nums">
           <div className="bg-white border border-[#DCE2DD] rounded-xl p-3">
             <p className="text-xs text-[#55635B]">Signed-Up Users</p>
             <p className="text-xl font-bold text-[#141B17] mt-0.5">
@@ -184,14 +233,25 @@ export function AdminInsightsModal({
               {summary ? summary.uniqueRestaurants : '—'}
             </p>
           </div>
+          <div className="bg-white border border-[#DCE2DD] rounded-xl p-3 col-span-2 sm:col-span-1">
+            <p className="text-xs text-[#55635B]">Recent Searches</p>
+            <p className="text-xl font-bold text-[#141B17] mt-0.5">
+              {searchSummary ? searchSummary.totalLogs : '—'}
+            </p>
+            {searchSummary ? (
+              <p className="text-[10px] text-[#55635B] mt-0.5 truncate">
+                {searchSummary.cacheHits} cached · {searchSummary.liveCalls} live
+              </p>
+            ) : null}
+          </div>
         </div>
 
         {/* Tabs */}
-        <div className="px-6 pt-3 border-b border-[#E4E7E4] flex items-center gap-6 text-sm font-medium">
+        <div className="px-6 pt-3 border-b border-[#E4E7E4] flex items-center gap-6 text-sm font-medium overflow-x-auto">
           <button
             type="button"
             onClick={() => setTab('users')}
-            className={`inline-flex items-center gap-1.5 pb-2.5 border-b-2 transition-colors cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 pb-2.5 border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
               tab === 'users'
                 ? 'border-[#14532D] text-[#141B17] font-semibold'
                 : 'border-transparent text-[#55635B] hover:text-[#141B17]'
@@ -203,7 +263,7 @@ export function AdminInsightsModal({
           <button
             type="button"
             onClick={() => setTab('top')}
-            className={`inline-flex items-center gap-1.5 pb-2.5 border-b-2 transition-colors cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 pb-2.5 border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
               tab === 'top'
                 ? 'border-[#14532D] text-[#141B17] font-semibold'
                 : 'border-transparent text-[#55635B] hover:text-[#141B17]'
@@ -211,6 +271,18 @@ export function AdminInsightsModal({
           >
             <TrendingUp className="w-4 h-4" aria-hidden="true" />
             <span>Most-Saved Restaurants ({summary?.uniqueRestaurants ?? 0})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('activity')}
+            className={`inline-flex items-center gap-1.5 pb-2.5 border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+              tab === 'activity'
+                ? 'border-[#14532D] text-[#141B17] font-semibold'
+                : 'border-transparent text-[#55635B] hover:text-[#141B17]'
+            }`}
+          >
+            <Activity className="w-4 h-4" aria-hidden="true" />
+            <span>Search Activity ({searchSummary?.totalLogs ?? 0})</span>
           </button>
         </div>
 
@@ -225,7 +297,19 @@ export function AdminInsightsModal({
             </div>
           ) : null}
 
-          {isLoading && !summary ? (
+          {searchErrorMsg ? (
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B] break-words"
+            >
+              <span className="font-semibold">Search Activity error:</span>{' '}
+              {searchErrorMsg}
+            </div>
+          ) : null}
+
+          {isLoading &&
+          ((tab !== 'activity' && !summary) ||
+            (tab === 'activity' && !searchSummary)) ? (
             <div className="space-y-3 animate-pulse">
               {[1, 2, 3].map((i) => (
                 <div
@@ -441,11 +525,187 @@ export function AdminInsightsModal({
               </ul>
             )
           ) : null}
+
+          {!isLoading && searchSummary && tab === 'activity' ? (
+            searchSummary.totalLogs === 0 ? (
+              <div className="text-center py-10 px-4 bg-[#FAFBF9] border border-[#DCE2DD] rounded-xl">
+                <p className="text-sm font-semibold text-[#141B17]">
+                  No searches recorded yet
+                </p>
+                <p className="text-xs text-[#55635B] mt-1 max-w-md mx-auto">
+                  Every search run by a guest or signed-in user from now on will be logged automatically here with query details, diet filter, and cache status.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-5">
+                {/* Summary Breakdown Row */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 tabular-nums">
+                  <div className="bg-[#FAFBF9] border border-[#DCE2DD] rounded-xl p-3.5 space-y-2">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-[#55635B]">
+                      Source &amp; Audience
+                    </p>
+                    <div className="space-y-1 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#4A554E]">29-day Cache Hits</span>
+                        <span className="font-semibold text-[#14532D]">
+                          {searchSummary.cacheHits} ({cacheHitRate}%)
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#4A554E]">Live AI Calls</span>
+                        <span className="font-semibold text-[#141B17]">
+                          {searchSummary.liveCalls}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between pt-1 border-t border-[#E4E7E4]">
+                        <span className="text-[#4A554E]">Signed-In / Guests</span>
+                        <span className="font-semibold text-[#141B17]">
+                          {searchSummary.signedInSearches} / {searchSummary.guestSearches}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="bg-[#FAFBF9] border border-[#DCE2DD] rounded-xl p-3.5 space-y-2">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-[#55635B]">
+                      By Diet Profile
+                    </p>
+                    <div className="space-y-1 text-xs">
+                      {DIET_ORDER.map((dietKey) => (
+                        <div
+                          key={dietKey}
+                          className="flex items-center justify-between gap-2"
+                        >
+                          <span className="text-[#4A554E] truncate">
+                            {DIET_DEFINITIONS[dietKey].label}
+                          </span>
+                          <span className="font-semibold text-[#141B17]">
+                            {searchSummary.dietCounts[dietKey]}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="bg-[#FAFBF9] border border-[#DCE2DD] rounded-xl p-3.5 space-y-2">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-[#55635B]">
+                      Top Cities &amp; Modes
+                    </p>
+                    {searchSummary.topCities.length === 0 ? (
+                      <p className="text-xs text-[#78857D]">
+                        No city data yet.
+                      </p>
+                    ) : (
+                      <div className="space-y-1 text-xs">
+                        {searchSummary.topCities.slice(0, 3).map((item) => (
+                          <div
+                            key={item.city}
+                            className="flex items-center justify-between gap-2"
+                          >
+                            <span className="text-[#4A554E] truncate">
+                              {item.city}
+                            </span>
+                            <span className="font-semibold text-[#141B17]">
+                              {item.count}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="pt-1 border-t border-[#E4E7E4] flex items-center justify-between text-[11px] text-[#55635B]">
+                      <span>Dish: {searchSummary.modeCounts.food}</span>
+                      <span>Menu: {searchSummary.modeCounts.restaurant}</span>
+                      <span>City: {searchSummary.modeCounts.city}</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Recent Queries List */}
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-[#55635B]">
+                      Latest Searches (Up to 100)
+                    </p>
+                  </div>
+                  <ul className="divide-y divide-[#EDF0ED] border border-[#DCE2DD] rounded-xl overflow-hidden bg-white">
+                    {searchSummary.logs.map((log) => (
+                      <li
+                        key={log.id}
+                        className="p-3.5 flex flex-col sm:flex-row sm:items-start justify-between gap-2.5"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="px-2 py-0.5 rounded bg-[#F3F5F3] border border-[#DCE2DD] text-[11px] font-semibold text-[#3C4A42]">
+                              {MODE_LABELS[log.mode]}
+                            </span>
+                            <p className="text-sm font-semibold text-[#141B17] break-words">
+                              {log.queryText}
+                            </p>
+                            {log.city ? (
+                              <span className="inline-flex items-center gap-1 text-xs text-[#55635B]">
+                                <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                <span className="truncate max-w-[200px]">{log.city}</span>
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#55635B]">
+                            <span className="font-medium text-[#14532D]">
+                              {DIET_DEFINITIONS[log.diet].label}
+                              {log.dairyFree ? ' · Dairy-Free' : ''}
+                            </span>
+                            {log.allergenSummary ? (
+                              <span className="text-[#92400E]">
+                                Avoid: {log.allergenSummary}
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <div className="flex items-center gap-1.5 text-[11px] text-[#78857D]">
+                            <User className="w-3 h-3 shrink-0" aria-hidden="true" />
+                            {log.isGuest ? (
+                              <span>Guest visitor</span>
+                            ) : (
+                              <span className="truncate">
+                                {log.userName ? `${log.userName} (${log.userEmail || 'Signed in'})` : log.userEmail || 'Signed-in user'}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex sm:flex-col items-center sm:items-end justify-between gap-1.5 shrink-0">
+                          {log.source === 'firestore' ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F3F8F4] border border-[#B8D4BE] text-[11px] font-semibold text-[#14532D]">
+                              <Database className="w-3 h-3" aria-hidden="true" />
+                              29-day Cache
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#FAFBF9] border border-[#DCE2DD] text-[11px] font-semibold text-[#4A554E]">
+                              <Sparkles className="w-3 h-3" aria-hidden="true" />
+                              Live AI
+                            </span>
+                          )}
+                          <span className="text-[11px] text-[#78857D] tabular-nums whitespace-nowrap">
+                            {new Date(log.createdAtMs).toLocaleString([], {
+                              month: 'short',
+                              day: 'numeric',
+                              hour: 'numeric',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            )
+          ) : null}
         </div>
 
         {/* Footer Note */}
         <div className="px-6 py-3 bg-[#F9FAF8] border-t border-[#E4E7E4] text-[11px] text-[#55635B]">
-          Includes Google-signed-in users only. Visitors who continue without signing in keep saved restaurants and dishes privately in their own browser.
+          Saved lists include Google-signed-in users only (guests store saves privately in their browser). Search Activity tracks recent searches from both guests and signed-in users.
         </div>
       </div>
     </div>

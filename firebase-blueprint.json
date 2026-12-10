@@ -269,6 +269,96 @@
         "modificationNote",
         "savedAt"
       ]
+    },
+    "SearchLog": {
+      "title": "SearchLog",
+      "description": "Append-only search activity record writable by authenticated sessions (including guests) and readable strictly by the app admin.",
+      "type": "object",
+      "properties": {
+        "actorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the Firebase Auth session that performed the search."
+        },
+        "isGuest": {
+          "type": "boolean",
+          "description": "True when performed by an anonymous guest session; false for verified Google users."
+        },
+        "userEmail": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional verified Google email when signed in."
+        },
+        "userName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional Google display name when signed in."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["food", "restaurant", "city"],
+          "description": "Search workspace mode used."
+        },
+        "queryText": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Dish name, restaurant name, or cuisine/city searched."
+        },
+        "city": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "City or area targeted by the search."
+        },
+        "diet": {
+          "type": "string",
+          "enum": [
+            "lacto-ovo-vegetarian",
+            "lacto-vegetarian",
+            "swaminarayan",
+            "jain"
+          ],
+          "description": "Selected dietary profile."
+        },
+        "dairyFree": {
+          "type": "boolean",
+          "description": "Whether the Dairy-Free toggle was active."
+        },
+        "allergenCount": {
+          "type": "integer",
+          "description": "Count of active allergen exclusions (0 to 20)."
+        },
+        "allergenSummary": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Comma-separated summary of active allergen exclusions."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["live", "firestore"],
+          "description": "Whether the result came from the 29-day Firestore cache or a live AI call."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the search was executed."
+        }
+      },
+      "required": [
+        "actorUid",
+        "isGuest",
+        "mode",
+        "queryText",
+        "city",
+        "diet",
+        "dairyFree",
+        "allergenCount",
+        "allergenSummary",
+        "source",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -295,6 +385,12 @@
         "$ref": "#/entities/SavedDish"
       },
       "description": "Private bookmarked favorite dishes owned by a verified signed-in user (admin read-only insights)."
+    },
+    "/searchLogs/{logId}": {
+      "schema": {
+        "$ref": "#/entities/SearchLog"
+      },
+      "description": "Append-only search activity logs writable by sessions and readable strictly by the verified app admin."
     }
   }
 }

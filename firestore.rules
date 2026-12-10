@@ -196,6 +196,50 @@ service cloud.firestore {
         data.savedAt is timestamp;
     }
 
+    function isValidSearchLog(data) {
+      return data.keys().hasAll([
+          'actorUid',
+          'isGuest',
+          'mode',
+          'queryText',
+          'city',
+          'diet',
+          'dairyFree',
+          'allergenCount',
+          'allergenSummary',
+          'source',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'actorUid',
+          'isGuest',
+          'userEmail',
+          'userName',
+          'mode',
+          'queryText',
+          'city',
+          'diet',
+          'dairyFree',
+          'allergenCount',
+          'allergenSummary',
+          'source',
+          'createdAt'
+        ]) &&
+        isValidId(data.actorUid) &&
+        data.isGuest is bool &&
+        isValidOptionalString(data, 'userEmail', 200) &&
+        isValidOptionalString(data, 'userName', 120) &&
+        data.mode in ['food', 'restaurant', 'city'] &&
+        data.queryText is string && data.queryText.size() >= 1 && data.queryText.size() <= 160 &&
+        data.city is string && data.city.size() <= 120 &&
+        data.diet in ['lacto-ovo-vegetarian', 'lacto-vegetarian', 'swaminarayan', 'jain'] &&
+        data.dairyFree is bool &&
+        data.allergenCount is int && data.allergenCount >= 0 && data.allergenCount <= 20 &&
+        data.allergenSummary is string && data.allergenSummary.size() <= 200 &&
+        data.source in ['live', 'firestore'] &&
+        data.createdAt is timestamp;
+    }
+
     // Shared Ingredient-Tagged Restaurant Menu Cache (Non-PII, Single-Doc Get Only, Anonymous Auth Supported)
     match /restaurantMenus/{menuId} {
       allow get: if isValidId(menuId);
@@ -341,6 +385,29 @@ service cloud.firestore {
       allow delete: if isVerifiedOwner(userId) &&
         isValidId(savedDishId) &&
         existing().ownerId == request.auth.uid;
+    }
+
+    // Admin-Only Search Activity Logs (Append-Only for Sessions, Read-Only for Verified Admin)
+    match /searchLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isSignedIn() &&
+        isValidId(logId) &&
+        isValidSearchLog(incoming()) &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        (
+          (incoming().isGuest == true &&
+            !('userEmail' in incoming()) &&
+            !('userName' in incoming())) ||
+          (incoming().isGuest == false &&
+            isVerifiedGoogleAccount() &&
+            (!('userEmail' in incoming()) || incoming().userEmail == request.auth.token.email))
+        );
+
+      allow update: if false;
+      allow delete: if isValidId(logId) && isAdmin();
     }
   }
 }

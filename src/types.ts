@@ -235,6 +235,35 @@ export interface AdminInsightsSummary {
   uniqueRestaurants: number;
 }
 
+export interface SearchLogEntry {
+  id: string;
+  actorUid: string;
+  isGuest: boolean;
+  userEmail?: string;
+  userName?: string;
+  mode: SearchMode;
+  queryText: string;
+  city: string;
+  diet: DietType;
+  dairyFree: boolean;
+  allergenCount: number;
+  allergenSummary: string;
+  source: 'live' | 'firestore';
+  createdAtMs: number;
+}
+
+export interface AdminSearchActivitySummary {
+  logs: SearchLogEntry[];
+  totalLogs: number;
+  cacheHits: number;
+  liveCalls: number;
+  guestSearches: number;
+  signedInSearches: number;
+  modeCounts: Record<SearchMode, number>;
+  dietCounts: Record<DietType, number>;
+  topCities: { city: string; count: number }[];
+}
+
 export interface DietRuleDefinition {
   id: DietType;
   label: string;

@@ -44,6 +44,7 @@ import {
   saveLocalSavedRestaurants,
   upsertCloudSavedRestaurant,
 } from './lib/savedRestaurants';
+import { logSearchActivity } from './lib/searchLogs';
 import { upsertUserProfile } from './lib/userProfiles';
 import type {
   AreaContext,
@@ -450,6 +451,16 @@ export default function App() {
             setCacheSaveState('saved');
             setResult(evaluated);
             setLastSearchedProfileKey(JSON.stringify(activeProfile));
+            void logSearchActivity({
+              mode: 'restaurant',
+              queryText: cachedMenu.restaurantName || targetRestaurant,
+              city: targetCity || cachedMenu.address || '',
+              diet: activeProfile.diet,
+              dairyFree: activeProfile.dairyFree,
+              allergens: activeProfile.allergens,
+              customAllergens: activeProfile.customAllergens,
+              source: 'firestore',
+            });
             setIsLoading(false);
             return;
           }
@@ -523,6 +534,33 @@ export default function App() {
           setResult(data);
           setLastSearchedProfileKey(JSON.stringify(activeProfile));
         }
+
+        const loggedQueryText =
+          modeToRun === 'food'
+            ? targetFood
+            : modeToRun === 'restaurant'
+              ? data.mode === 'restaurant'
+                ? data.restaurant.name || targetRestaurant
+                : targetRestaurant
+              : targetCuisine
+                ? `${targetCuisine} in ${targetCity}`
+                : targetCity;
+
+        const loggedCity =
+          modeToRun === 'restaurant'
+            ? targetCity || (data.mode === 'restaurant' ? data.restaurant.address : '')
+            : targetCity;
+
+        void logSearchActivity({
+          mode: modeToRun,
+          queryText: loggedQueryText,
+          city: loggedCity,
+          diet: activeProfile.diet,
+          dairyFree: activeProfile.dairyFree,
+          allergens: activeProfile.allergens,
+          customAllergens: activeProfile.customAllergens,
+          source: 'live',
+        });
       } catch (err) {
         setErrorMsg(
           err instanceof Error

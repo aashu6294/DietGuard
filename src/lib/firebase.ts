@@ -89,6 +89,9 @@ export function isAdminUser(user: User | null | undefined): boolean {
 let pendingAnonSignIn: Promise<User | null> | null = null;
 
 export async function ensureAnonymousSession(): Promise<User | null> {
+  if (typeof auth.authStateReady === 'function') {
+    await auth.authStateReady();
+  }
   if (auth.currentUser) {
     return auth.currentUser;
   }
