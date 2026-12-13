@@ -39,9 +39,14 @@
           "maxLength": 500,
           "description": "Optional verified Google Maps URL for the restaurant."
         },
+        "menuSource": {
+          "type": "string",
+          "enum": ["web", "camera"],
+          "description": "Optional origin of the menu data (web grounding or camera menu scan)."
+        },
         "dishes": {
           "type": "array",
-          "description": "Bounded list (1 to 40) of ingredient-tagged menu dishes."
+          "description": "Bounded list (1 to 80) of ingredient-tagged menu dishes."
         },
         "expiresAtMs": {
           "type": "integer",
@@ -115,6 +120,18 @@
         "savedDishCount": {
           "type": "integer",
           "description": "Optional current count of cloud-saved dishes (0 to 200)."
+        },
+        "allergens": {
+          "type": "array",
+          "description": "Optional bounded list (0 to 5) of saved preset allergen exclusions (peanuts, tree-nuts, soy, wheat-gluten, sesame)."
+        },
+        "dairyFree": {
+          "type": "boolean",
+          "description": "Optional saved Dairy-Free preference toggle."
+        },
+        "customAllergens": {
+          "type": "array",
+          "description": "Optional bounded list (0 to 10) of saved custom allergen strings (each 1 to 40 chars)."
         },
         "createdAt": {
           "type": "string",
@@ -298,7 +315,7 @@
         },
         "mode": {
           "type": "string",
-          "enum": ["food", "restaurant", "city"],
+          "enum": ["food", "restaurant", "city", "scan"],
           "description": "Search workspace mode used."
         },
         "queryText": {
@@ -359,6 +376,183 @@
         "source",
         "createdAt"
       ]
+    },
+    "UserFeedback": {
+      "title": "UserFeedback",
+      "description": "Append-only user feedback notes (ingredient corrections, feature ideas, or general comments) writable by authenticated sessions including guests and readable strictly by the verified app admin.",
+      "type": "object",
+      "properties": {
+        "actorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the Firebase Auth session that submitted the feedback."
+        },
+        "isGuest": {
+          "type": "boolean",
+          "description": "True when submitted by an anonymous guest session; false for verified Google users."
+        },
+        "userEmail": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional verified Google account email when signed in."
+        },
+        "userName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional Google display name when signed in."
+        },
+        "contactEmail": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional reply email voluntarily entered by the user."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["ingredient-issue", "feature-idea", "general"],
+          "description": "Feedback category selected by the user."
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1500,
+          "description": "Free-text user feedback note."
+        },
+        "entryPoint": {
+          "type": "string",
+          "enum": ["results", "header"],
+          "description": "Where in the UI the user opened the feedback modal."
+        },
+        "contextSummary": {
+          "type": "string",
+          "maxLength": 280,
+          "description": "Optional auto-attached summary of the active search result and diet profile."
+        },
+        "contextMode": {
+          "type": "string",
+          "enum": ["food", "restaurant", "city", "scan"],
+          "description": "Optional search mode active when feedback was submitted."
+        },
+        "contextDiet": {
+          "type": "string",
+          "enum": [
+            "lacto-ovo-vegetarian",
+            "lacto-vegetarian",
+            "swaminarayan",
+            "jain"
+          ],
+          "description": "Optional dietary profile active when feedback was submitted."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the feedback was submitted."
+        }
+      },
+      "required": [
+        "actorUid",
+        "isGuest",
+        "category",
+        "message",
+        "entryPoint",
+        "createdAt"
+      ]
+    },
+    "SearchResultCache": {
+      "title": "SearchResultCache",
+      "description": "Shared non-PII 14-day cache for Search by Food and Explore by City results keyed by deterministic query and dietary profile hash.",
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["food", "city"],
+          "description": "Whether this cached result is for Search by Food or Explore by City."
+        },
+        "queryLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Normalized dish name (food mode) or city/cuisine label (city mode)."
+        },
+        "city": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "City or area searched."
+        },
+        "cuisine": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Optional cuisine filter for Explore by City."
+        },
+        "diet": {
+          "type": "string",
+          "enum": [
+            "lacto-ovo-vegetarian",
+            "lacto-vegetarian",
+            "swaminarayan",
+            "jain"
+          ],
+          "description": "Dietary strictness profile used for this search."
+        },
+        "dairyFree": {
+          "type": "boolean",
+          "description": "Whether Dairy-Free mode was active."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600,
+          "description": "Short dietary availability overview."
+        },
+        "restaurants": {
+          "type": "array",
+          "description": "Bounded list (1 to 30) of evaluated restaurant cards for this search."
+        },
+        "expiresAtMs": {
+          "type": "integer",
+          "description": "Cache expiration timestamp in epoch milliseconds (max 15 days from write time)."
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the session that initially cached this search."
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the session that last refreshed this search."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the search cache entry was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the search cache entry was last updated."
+        }
+      },
+      "required": [
+        "mode",
+        "queryLabel",
+        "city",
+        "diet",
+        "dairyFree",
+        "summary",
+        "restaurants",
+        "expiresAtMs",
+        "createdBy",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -391,6 +585,18 @@
         "$ref": "#/entities/SearchLog"
       },
       "description": "Append-only search activity logs writable by sessions and readable strictly by the verified app admin."
+    },
+    "/feedback/{feedbackId}": {
+      "schema": {
+        "$ref": "#/entities/UserFeedback"
+      },
+      "description": "Append-only user feedback notes writable by sessions (including guests) and readable/deletable strictly by the verified app admin."
+    },
+    "/searchResultCache/{cacheId}": {
+      "schema": {
+        "$ref": "#/entities/SearchResultCache"
+      },
+      "description": "Shared 14-day non-PII cache for Search by Food and Explore by City results (single-doc get only, no list enumeration)."
     }
   }
 }

@@ -149,7 +149,10 @@ export async function fetchAdminSearchLogs(): Promise<AdminSearchActivitySummary
     for (const docSnap of snap.docs) {
       const data = docSnap.data();
       const mode: SearchMode =
-        data.mode === 'food' || data.mode === 'restaurant' || data.mode === 'city'
+        data.mode === 'food' ||
+        data.mode === 'restaurant' ||
+        data.mode === 'city' ||
+        data.mode === 'scan'
           ? data.mode
           : 'food';
       const diet: DietType =
@@ -196,6 +199,7 @@ export async function fetchAdminSearchLogs(): Promise<AdminSearchActivitySummary
       food: 0,
       restaurant: 0,
       city: 0,
+      scan: 0,
     };
 
     const dietCounts: Record<DietType, number> = {

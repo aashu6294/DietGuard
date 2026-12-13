@@ -8,7 +8,7 @@ import {
 } from 'firebase/firestore';
 import type { CachedRestaurantMenu } from '../types';
 import { db, ensureAnonymousSession, handleFirestoreError, OperationType } from './firebase';
-import { normalizeTaggedDishes } from './dietEvaluator';
+import { mergeTaggedDishes, normalizeTaggedDishes } from './dietEvaluator';
 
 // 29 days in ms — stays safely beneath the 30-day (2592000000 ms) server-side rule ceiling (Google Maps ToS max)
 const CACHE_TTL_MS = 29 * 24 * 60 * 60 * 1000;
@@ -55,6 +55,10 @@ export async function getCachedRestaurantMenu(
         overview: String(data.overview || ''),
         placeId: typeof data.placeId === 'string' ? data.placeId : undefined,
         mapsUrl: typeof data.mapsUrl === 'string' ? data.mapsUrl : undefined,
+        menuSource:
+          data.menuSource === 'camera' || data.menuSource === 'web'
+            ? data.menuSource
+            : undefined,
         dishes,
         expiresAtMs,
         updatedAtMs: toMillis(data.updatedAt) ?? toMillis(data.createdAt),
@@ -79,7 +83,7 @@ export async function getCachedRestaurantMenu(
 }
 
 function buildSanitizedWriteFields(menu: CachedRestaurantMenu) {
-  const dishes = normalizeTaggedDishes(menu.dishes).slice(0, 40);
+  const dishes = normalizeTaggedDishes(menu.dishes).slice(0, 80);
   const expiresAtMs = Math.floor(Date.now() + CACHE_TTL_MS);
 
   const payload: Record<string, unknown> = {
@@ -91,6 +95,7 @@ function buildSanitizedWriteFields(menu: CachedRestaurantMenu) {
     )
       .trim()
       .slice(0, 600),
+    menuSource: menu.menuSource === 'camera' ? 'camera' : 'web',
     dishes,
     expiresAtMs,
   };
@@ -178,3 +183,156 @@ export async function saveCachedRestaurantMenu(
   if (skippedFresh) return 'skipped-fresh';
   return 'error';
 }
+
+export interface SaveScannedMenuResult {
+  status: 'created' | 'merged' | 'already-covered' | 'skipped-auth' | 'error';
+  mergedMenu?: CachedRestaurantMenu;
+  addedCount: number;
+  totalCount: number;
+}
+
+export async function saveOrMergeScannedMenu(
+  menu: CachedRestaurantMenu,
+  extraAliasIds: string[] = [],
+): Promise<SaveScannedMenuResult> {
+  const user = await ensureAnonymousSession();
+  if (!user) {
+    return { status: 'skipped-auth', addedCount: 0, totalCount: menu.dishes.length };
+  }
+
+  const normalizedIncoming = normalizeTaggedDishes(menu.dishes).slice(0, 80);
+  const targetIds = Array.from(
+    new Set([menu.menuId, ...extraAliasIds].filter(isValidMenuId)),
+  );
+  if (targetIds.length === 0 || normalizedIncoming.length === 0) {
+    return { status: 'error', addedCount: 0, totalCount: 0 };
+  }
+
+  const cameraMenu: CachedRestaurantMenu = {
+    ...menu,
+    menuSource: 'camera',
+    dishes: normalizedIncoming,
+  };
+
+  let createdAny = false;
+  let mergedAny = false;
+  let alreadyCovered = false;
+  let bestAddedCount = 0;
+  let finalMenu: CachedRestaurantMenu = cameraMenu;
+
+  for (const menuId of targetIds) {
+    const docPath = `${COLLECTION}/${menuId}`;
+    const ref = doc(db, COLLECTION, menuId);
+
+    try {
+      const existingSnap = await getDoc(ref);
+
+      if (!existingSnap.exists()) {
+        const baseFields = buildSanitizedWriteFields({ ...cameraMenu, menuId });
+        await setDoc(ref, {
+          ...baseFields,
+          createdBy: user.uid,
+          updatedBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        createdAny = true;
+      } else {
+        const existingData = existingSnap.data();
+        const existingDishes = normalizeTaggedDishes(existingData.dishes);
+        const isOwner = existingData.createdBy === user.uid;
+        const isExpired = Number(existingData.expiresAtMs || 0) <= Date.now();
+        const { dishes: combinedDishes, addedCount } = mergeTaggedDishes(
+          existingDishes,
+          normalizedIncoming,
+          80,
+        );
+        const expiresAtMs = Math.floor(Date.now() + CACHE_TTL_MS);
+
+        if (combinedDishes.length > existingDishes.length) {
+          // Strictly additive merge — allowed for any authenticated user (or owner/expired)
+          await updateDoc(ref, {
+            dishes: combinedDishes,
+            menuSource: 'camera',
+            expiresAtMs,
+            updatedBy: user.uid,
+            updatedAt: serverTimestamp(),
+          });
+          mergedAny = true;
+          bestAddedCount = Math.max(bestAddedCount, addedCount);
+          finalMenu = {
+            ...cameraMenu,
+            menuId,
+            dishes: combinedDishes,
+            expiresAtMs,
+            updatedAtMs: Date.now(),
+          };
+        } else if (isOwner || isExpired) {
+          const baseFields = buildSanitizedWriteFields({
+            ...cameraMenu,
+            menuId,
+            dishes: combinedDishes,
+          });
+          await updateDoc(ref, {
+            ...baseFields,
+            updatedBy: user.uid,
+            updatedAt: serverTimestamp(),
+          });
+          mergedAny = true;
+          finalMenu = {
+            ...cameraMenu,
+            menuId,
+            dishes: combinedDishes,
+            expiresAtMs,
+            updatedAtMs: Date.now(),
+          };
+        } else {
+          alreadyCovered = true;
+          finalMenu = {
+            ...cameraMenu,
+            menuId,
+            dishes: existingDishes,
+            expiresAtMs: Number(existingData.expiresAtMs || expiresAtMs),
+            updatedAtMs: toMillis(existingData.updatedAt) ?? Date.now(),
+          };
+        }
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/permission|insufficient/i.test(msg)) {
+        try {
+          handleFirestoreError(error, OperationType.WRITE, docPath);
+        } catch {
+          // Continue cleanly if one alias write fails
+        }
+      }
+    }
+  }
+
+  if (mergedAny) {
+    return {
+      status: 'merged',
+      mergedMenu: finalMenu,
+      addedCount: bestAddedCount,
+      totalCount: finalMenu.dishes.length,
+    };
+  }
+  if (createdAny) {
+    return {
+      status: 'created',
+      mergedMenu: finalMenu,
+      addedCount: finalMenu.dishes.length,
+      totalCount: finalMenu.dishes.length,
+    };
+  }
+  if (alreadyCovered) {
+    return {
+      status: 'already-covered',
+      mergedMenu: finalMenu,
+      addedCount: 0,
+      totalCount: finalMenu.dishes.length,
+    };
+  }
+  return { status: 'error', addedCount: 0, totalCount: normalizedIncoming.length };
+}
+

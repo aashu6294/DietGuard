@@ -255,7 +255,7 @@ export function normalizeTaggedDishes(rawDishes: unknown): TaggedMenuDish[] {
 
   return rawDishes
     .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'))
-    .slice(0, 40)
+    .slice(0, 80)
     .map((d) => {
       const contains = createEmptyContainsFlags();
       const rawContains =
@@ -308,11 +308,63 @@ export function normalizeTaggedDishes(rawDishes: unknown): TaggedMenuDish[] {
     .filter((d) => d.dishName.length > 0);
 }
 
+function normalizeDishMergeKey(dishName: string): string {
+  return dishName
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+export function mergeTaggedDishes(
+  existingDishes: TaggedMenuDish[],
+  incomingDishes: TaggedMenuDish[],
+  maxDishes = 80,
+): { dishes: TaggedMenuDish[]; addedCount: number } {
+  const merged: TaggedMenuDish[] = [];
+  const keyToIndex = new Map<string, number>();
+
+  for (const dish of existingDishes) {
+    const key = normalizeDishMergeKey(dish.dishName);
+    if (!key || keyToIndex.has(key)) continue;
+    keyToIndex.set(key, merged.length);
+    merged.push(dish);
+    if (merged.length >= maxDishes) break;
+  }
+
+  let addedCount = 0;
+  for (const dish of incomingDishes) {
+    const key = normalizeDishMergeKey(dish.dishName);
+    if (!key) continue;
+    const existingIdx = keyToIndex.get(key);
+    if (existingIdx !== undefined) {
+      // Keep the richer description/ingredient detail without shrinking dish count
+      const prev = merged[existingIdx];
+      if (
+        (dish.description.length > prev.description.length ||
+          dish.ingredients.length > prev.ingredients.length) &&
+        dish.dishName.length > 0
+      ) {
+        merged[existingIdx] = dish;
+      }
+      continue;
+    }
+    if (merged.length < maxDishes) {
+      keyToIndex.set(key, merged.length);
+      merged.push(dish);
+      addedCount += 1;
+    }
+  }
+
+  return { dishes: merged, addedCount };
+}
+
 export function evaluateTaggedMenu(
   menu: CachedRestaurantMenu,
   profile: DietaryProfile & { diet: DietType },
   groundingLinks: GroundingLink[] = [],
-  cacheSource: 'firestore' | 'live' = 'live',
+  cacheSource: 'firestore' | 'live' | 'camera' = 'live',
 ): RestaurantSearchResponse {
   const blockedFlags = getBlockedFlagsForProfile(profile);
   const blockedSet = new Set<IngredientFlagKey>(blockedFlags);
@@ -423,5 +475,6 @@ export function evaluateTaggedMenu(
     taggedMenu: menu,
     cacheSource,
     cachedAtMs: menu.updatedAtMs,
+    menuSource: menu.menuSource ?? (cacheSource === 'camera' ? 'camera' : 'web'),
   };
 }

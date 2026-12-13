@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { BookOpen, Check, ChevronDown, ChevronUp, Plus, ShieldCheck, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, Plus, ShieldCheck, X } from 'lucide-react';
 import {
   ALLERGEN_OPTIONS,
   DIET_DEFINITIONS,
@@ -11,7 +11,6 @@ import {
 interface DietProfileBarProps {
   profile: DietaryProfile;
   onChangeProfile: (next: DietaryProfile) => void;
-  onOpenRules: () => void;
   highlightDietSelection?: boolean;
 }
 
@@ -30,7 +29,6 @@ const MOBILE_DIET_ROWS: [DietType, DietType][] = [
 export function DietProfileBar({
   profile,
   onChangeProfile,
-  onOpenRules,
   highlightDietSelection = false,
 }: DietProfileBarProps) {
   const [customInput, setCustomInput] = useState('');
@@ -48,8 +46,8 @@ export function DietProfileBar({
 
   const handleAddCustomAllergen = (e: FormEvent) => {
     e.preventDefault();
-    const cleaned = customInput.trim();
-    if (!cleaned) return;
+    const cleaned = customInput.replace(/\s+/g, ' ').trim().slice(0, 40);
+    if (!cleaned || profile.customAllergens.length >= 10) return;
     const duplicate = profile.customAllergens.some(
       (item) => item.toLowerCase() === cleaned.toLowerCase(),
     );
@@ -103,16 +101,7 @@ export function DietProfileBar({
             )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={onOpenRules}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-[#14532D] bg-[#EAF4EC] border border-[#14532D]/45 hover:bg-[#DCEEE0] rounded-lg shadow-2xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <BookOpen className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span>Diet Rules</span>
-            </button>
-
+          <div className="flex items-center gap-2 shrink-0 md:hidden">
             <button
               type="button"
               onClick={() => setMobileFiltersOpen((v) => !v)}
@@ -309,13 +298,18 @@ export function DietProfileBar({
               type="text"
               value={customInput}
               onChange={(e) => setCustomInput(e.target.value)}
-              placeholder="Custom allergen..."
+              placeholder={
+                profile.customAllergens.length >= 10
+                  ? 'Max 10 custom'
+                  : 'Custom allergen...'
+              }
+              disabled={profile.customAllergens.length >= 10}
               maxLength={32}
-              className="w-32 sm:w-36 px-2.5 py-1 text-xs bg-white border border-[#D4DCD5] rounded-md text-[#141B17] placeholder:text-[#78857D] focus:outline-none focus:border-[#14532D]"
+              className="w-32 sm:w-36 px-2.5 py-1 text-xs bg-white border border-[#D4DCD5] rounded-md text-[#141B17] placeholder:text-[#78857D] focus:outline-none focus:border-[#14532D] disabled:opacity-55"
             />
             <button
               type="submit"
-              disabled={!customInput.trim()}
+              disabled={!customInput.trim() || profile.customAllergens.length >= 10}
               aria-label="Add custom allergen"
               className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium bg-white border border-[#D4DCD5] rounded-md text-[#3C4A42] hover:text-[#141B17] hover:border-[#9AA89F] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0"
             >

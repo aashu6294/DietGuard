@@ -3,8 +3,17 @@ import { APIProvider } from '@vis.gl/react-google-maps';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { AlertCircle, Bookmark, RefreshCw, X } from 'lucide-react';
 import { AdminInsightsModal } from './components/AdminInsightsModal';
+import { BranchAutocompleteField } from './components/BranchAutocompleteField';
 import { DietaryRulesModal } from './components/DietaryRulesModal';
 import { DietProfileBar } from './components/DietProfileBar';
+import { FeedbackModal } from './components/FeedbackModal';
+import {
+  LEGAL_PAGE_PATHS,
+  LEGAL_PAGE_TITLES,
+  LegalSupportPages,
+  resolveLegalPageFromPath,
+  type LegalPageId,
+} from './components/LegalSupportPages';
 import {
   ResultViews,
   type SaveDishCandidate,
@@ -12,23 +21,40 @@ import {
 } from './components/ResultViews';
 import { SafetyAcknowledgmentModal } from './components/SafetyAcknowledgmentModal';
 import { SavedRestaurantsDrawer } from './components/SavedRestaurantsDrawer';
+import {
+  ScanConfirmBar,
+  type PendingScanConfirmation,
+} from './components/ScanConfirmBar';
 import { SearchWorkspace } from './components/SearchWorkspace';
 import { TopNavHeader } from './components/TopNavHeader';
 import { WelcomeSyncModal } from './components/WelcomeSyncModal';
 import {
   buildCandidateMenuIds,
+  buildMenuCacheId,
   evaluateTaggedMenu,
 } from './lib/dietEvaluator';
 import {
+  areAllergenPrefsEqual,
+  fetchCloudAllergenPrefs,
+  loadLocalAllergenPrefs,
+  mergeAllergenPrefs,
+  sanitizeAllergenPrefs,
+  saveLocalAllergenPrefs,
+  type SavedAllergenPrefs,
+} from './lib/dietaryPrefs';
+import {
   auth,
+  ensureAnonymousSession,
   isAdminUser,
   isVerifiedGoogleUser,
   signInWithGoogle,
   signOutToGuest,
 } from './lib/firebase';
+import type { PreparedMenuPhoto } from './lib/imageCompression';
 import {
   getCachedRestaurantMenu,
   saveCachedRestaurantMenu,
+  saveOrMergeScannedMenu,
 } from './lib/menuCache';
 import {
   deleteCloudSavedDish,
@@ -44,21 +70,33 @@ import {
   saveLocalSavedRestaurants,
   upsertCloudSavedRestaurant,
 } from './lib/savedRestaurants';
+import {
+  buildCitySearchCacheId,
+  buildFoodSearchCacheId,
+  getCachedCitySearch,
+  getCachedFoodSearch,
+  saveCachedCitySearch,
+  saveCachedFoodSearch,
+} from './lib/searchResultCache';
 import { logSearchActivity } from './lib/searchLogs';
 import { upsertUserProfile } from './lib/userProfiles';
-import type {
-  AreaContext,
-  CachedRestaurantMenu,
-  CityExploreResponse,
-  DietaryProfile,
-  FoodSearchResponse,
-  GroundingLink,
-  LatLngPoint,
-  RestaurantSearchResponse,
-  SavedDish,
-  SavedRestaurant,
-  SearchMode,
-  SelectedBranch,
+import {
+  DIET_DEFINITIONS,
+  type AreaContext,
+  type CachedRestaurantMenu,
+  type CityExploreResponse,
+  type DietaryProfile,
+  type FeedbackContextPayload,
+  type FeedbackEntryPoint,
+  type FoodSearchResponse,
+  type GroundingLink,
+  type LatLngPoint,
+  type MenuScanApiResponse,
+  type RestaurantSearchResponse,
+  type SavedDish,
+  type SavedRestaurant,
+  type SearchMode,
+  type SelectedBranch,
 } from './types';
 
 type AnySearchResult =
@@ -68,6 +106,9 @@ type AnySearchResult =
 
 const MAPS_API_KEY =
   (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined)?.trim() || '';
+
+const DEFAULT_DOCUMENT_TITLE =
+  'DietGuard — Verified Dietary & Allergen Restaurant Finder';
 
 const WELCOME_MODAL_KEY = 'dietguard_welcome_modal_dismissed_v1';
 const FIRST_SAVE_PROMPT_KEY = 'dietguard_first_save_prompt_seen_v1';
@@ -91,12 +132,74 @@ function writeStorageFlag(key: string): void {
   }
 }
 
+function isTransientNetworkError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  return /load failed|failed to fetch|networkerror|network connection was lost|load cancelled|unexpected end of json/i.test(
+    msg,
+  );
+}
+
+function formatSearchErrorMessage(error: unknown, fallback: string): string {
+  if (isTransientNetworkError(error)) {
+    return 'Your connection was interrupted while loading results (common on mobile if you switch apps or signal dips). Keep this screen open and tap Retry.';
+  }
+  if (error instanceof Error && error.message.trim()) {
+    return error.message;
+  }
+  return fallback;
+}
+
+async function fetchJsonResilient(
+  input: RequestInfo | URL,
+  init: RequestInit,
+): Promise<{ response: Response; rawText: string }> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await fetch(input, init);
+      if (
+        attempt === 0 &&
+        (response.status === 502 || response.status === 503 || response.status === 504)
+      ) {
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
+      const rawText = await response.text();
+      return { response, rawText };
+    } catch (err) {
+      lastError = err;
+      if (attempt === 0 && isTransientNetworkError(err)) {
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError;
+}
+
+function safeParseJson<T>(rawText: string): T | null {
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
-  const [profile, setProfile] = useState<DietaryProfile>({
-    diet: null,
-    allergens: [],
-    dairyFree: false,
-    customAllergens: [],
+  const [profile, setProfile] = useState<DietaryProfile>(() => {
+    const savedPrefs = loadLocalAllergenPrefs();
+    return {
+      diet: null,
+      allergens: savedPrefs.allergens,
+      dairyFree: savedPrefs.dairyFree,
+      customAllergens: savedPrefs.customAllergens,
+    };
+  });
+  const allergenPrefsRef = useRef<SavedAllergenPrefs>({
+    allergens: profile.allergens,
+    dairyFree: profile.dairyFree,
+    customAllergens: profile.customAllergens,
   });
 
   const [activeMode, setActiveMode] = useState<SearchMode>('food');
@@ -127,8 +230,15 @@ export default function App() {
   // Active ingredient-tagged restaurant menu for zero-call instant re-filtering & Firestore cache saves
   const [activeTaggedMenu, setActiveTaggedMenu] = useState<CachedRestaurantMenu | null>(null);
   const [activeRestaurantLinks, setActiveRestaurantLinks] = useState<GroundingLink[]>([]);
-  const [activeCacheSource, setActiveCacheSource] = useState<'firestore' | 'live'>('live');
+  const [activeCacheSource, setActiveCacheSource] = useState<'firestore' | 'live' | 'camera'>('live');
   const [cacheSaveState, setCacheSaveState] = useState<'idle' | 'saved'>('idle');
+
+  // Camera / Physical Menu Scan state
+  const [scanPhotos, setScanPhotos] = useState<PreparedMenuPhoto[]>([]);
+  const [pendingScanConfirm, setPendingScanConfirm] = useState<PendingScanConfirmation | null>(null);
+  const [scanBatchKey, setScanBatchKey] = useState(0);
+  const [isSavingScan, setIsSavingScan] = useState(false);
+  const [scanSaveFeedback, setScanSaveFeedback] = useState<string | null>(null);
 
   const [isRulesModalOpen, setIsRulesModalOpen] = useState(false);
 
@@ -159,6 +269,8 @@ export default function App() {
   const [isSavedDrawerOpen, setIsSavedDrawerOpen] = useState(false);
   const [savedDrawerTab, setSavedDrawerTab] = useState<'restaurants' | 'dishes'>('restaurants');
   const [isAdminModalOpen, setIsAdminModalOpen] = useState(false);
+  const [isFeedbackModalOpen, setIsFeedbackModalOpen] = useState(false);
+  const [feedbackEntryPoint, setFeedbackEntryPoint] = useState<FeedbackEntryPoint>('header');
   const [googleUser, setGoogleUser] = useState<User | null>(null);
   const [isAuthChecked, setIsAuthChecked] = useState(false);
   const [isAuthBusy, setIsAuthBusy] = useState(false);
@@ -170,6 +282,48 @@ export default function App() {
   const [firstSavePromptName, setFirstSavePromptName] = useState<string | null>(
     null,
   );
+
+  const [activeLegalPage, setActiveLegalPage] = useState<LegalPageId | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return resolveLegalPageFromPath(window.location.pathname);
+  });
+
+  const navigateToLegalPage = useCallback((page: LegalPageId) => {
+    setActiveLegalPage(page);
+    if (typeof window !== 'undefined') {
+      const targetPath = LEGAL_PAGE_PATHS[page];
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({ legalPage: page }, '', targetPath);
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
+  const navigateHome = useCallback(() => {
+    setActiveLegalPage(null);
+    if (typeof window !== 'undefined') {
+      if (window.location.pathname !== '/') {
+        window.history.pushState({ legalPage: null }, '', '/');
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      setActiveLegalPage(resolveLegalPageFromPath(window.location.pathname));
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.title = activeLegalPage
+      ? LEGAL_PAGE_TITLES[activeLegalPage]
+      : DEFAULT_DOCUMENT_TITLE;
+  }, [activeLegalPage]);
 
   const isAdmin = isAdminUser(googleUser);
 
@@ -191,6 +345,47 @@ export default function App() {
     [savedDishes],
   );
 
+  const activeFeedbackContext = useMemo<FeedbackContextPayload | null>(() => {
+    if (!result) return null;
+    const dietLabel = profile.diet ? DIET_DEFINITIONS[profile.diet].label : '';
+    const dietPart = [dietLabel, profile.dairyFree ? 'Dairy-Free' : '']
+      .filter(Boolean)
+      .join(' · ');
+
+    let subject = '';
+    let contextMode: SearchMode = result.mode;
+    if (result.mode === 'food') {
+      subject = `Find Dish · "${result.foodItem}" in ${result.city}`;
+    } else if (result.mode === 'restaurant') {
+      const addrPart = result.restaurant.address
+        ? ` (${result.restaurant.address})`
+        : '';
+      if (result.cacheSource === 'camera') {
+        contextMode = 'scan';
+        subject = `Scanned Menu · ${result.restaurant.name}${addrPart}`;
+      } else {
+        subject = `Menu Details · ${result.restaurant.name}${addrPart}`;
+      }
+    } else {
+      const target = result.cuisine
+        ? `${result.cuisine} in ${result.city}`
+        : result.city;
+      subject = `Explore City · ${target}`;
+    }
+
+    const summary = [subject, dietPart].filter(Boolean).join(' · ').slice(0, 280);
+    return {
+      summary,
+      mode: contextMode,
+      diet: profile.diet ?? undefined,
+    };
+  }, [result, profile.diet, profile.dairyFree]);
+
+  const handleOpenFeedback = useCallback((entry: FeedbackEntryPoint) => {
+    setFeedbackEntryPoint(entry);
+    setIsFeedbackModalOpen(true);
+  }, []);
+
   // Observe optional Google Sign-In, merge local restaurants & dishes, and sync /users/{uid} profile
   useEffect(() => {
     let active = true;
@@ -205,15 +400,32 @@ export default function App() {
         void Promise.all([
           mergeLocalAndCloudSaved(user.uid, savedRestaurantsRef.current),
           mergeLocalAndCloudSavedDishes(user.uid, savedDishesRef.current),
+          fetchCloudAllergenPrefs(user),
         ])
-          .then(([mergedRestaurants, mergedDishes]) => {
+          .then(([mergedRestaurants, mergedDishes, cloudAllergenPrefs]) => {
             if (!active) return;
             setSavedRestaurants(mergedRestaurants);
             setSavedDishes(mergedDishes);
+
+            const localPrefs = allergenPrefsRef.current;
+            const mergedPrefs = cloudAllergenPrefs
+              ? mergeAllergenPrefs(localPrefs, cloudAllergenPrefs)
+              : sanitizeAllergenPrefs(localPrefs);
+
+            saveLocalAllergenPrefs(mergedPrefs);
+            allergenPrefsRef.current = mergedPrefs;
+            setProfile((prev) => ({
+              ...prev,
+              allergens: mergedPrefs.allergens,
+              dairyFree: mergedPrefs.dairyFree,
+              customAllergens: mergedPrefs.customAllergens,
+            }));
+
             void upsertUserProfile(
               user,
               mergedRestaurants.length,
               mergedDishes.length,
+              mergedPrefs,
             );
           })
           .finally(() => {
@@ -360,7 +572,7 @@ export default function App() {
         skipSafetyCheck?: boolean;
       },
     ) => {
-      if (isLoading) return;
+      if (isLoading || modeToRun === 'scan') return;
 
       if (!profile.diet) {
         setDietSelectionError(true);
@@ -428,41 +640,102 @@ export default function App() {
 
       setIsLoading(true);
       setErrorMsg(null);
+      setPendingScanConfirm(null);
+      setScanSaveFeedback(null);
 
       try {
-        // Cache-first lookup in shared Firebase Firestore before calling Gemini for Restaurant Audits
-        if (modeToRun === 'restaurant' && !overrides?.forceRefresh) {
-          const candidateIds = buildCandidateMenuIds(
-            targetRestaurant,
-            activeBranch?.formattedAddress || targetCity,
-            activeBranch?.placeId,
-          );
-          const cachedMenu = await getCachedRestaurantMenu(candidateIds);
-          if (cachedMenu) {
-            const evaluated = evaluateTaggedMenu(
-              cachedMenu,
-              activeProfile,
-              [],
-              'firestore',
+        const foodCacheId =
+          modeToRun === 'food'
+            ? buildFoodSearchCacheId(targetFood, targetCity, activeProfile)
+            : '';
+        const cityCacheId =
+          modeToRun === 'city'
+            ? buildCitySearchCacheId(
+                targetCity,
+                targetCuisine || undefined,
+                activeProfile,
+              )
+            : '';
+
+        // Cache-first lookup in shared Firebase Firestore before calling Gemini
+        if (!overrides?.forceRefresh) {
+          if (modeToRun === 'restaurant') {
+            const candidateIds = buildCandidateMenuIds(
+              targetRestaurant,
+              activeBranch?.formattedAddress || targetCity,
+              activeBranch?.placeId,
             );
-            setActiveTaggedMenu(cachedMenu);
-            setActiveRestaurantLinks(evaluated.groundingLinks);
-            setActiveCacheSource('firestore');
-            setCacheSaveState('saved');
-            setResult(evaluated);
-            setLastSearchedProfileKey(JSON.stringify(activeProfile));
-            void logSearchActivity({
-              mode: 'restaurant',
-              queryText: cachedMenu.restaurantName || targetRestaurant,
-              city: targetCity || cachedMenu.address || '',
-              diet: activeProfile.diet,
-              dairyFree: activeProfile.dairyFree,
-              allergens: activeProfile.allergens,
-              customAllergens: activeProfile.customAllergens,
-              source: 'firestore',
-            });
-            setIsLoading(false);
-            return;
+            const cachedMenu = await getCachedRestaurantMenu(candidateIds);
+            if (cachedMenu) {
+              const evaluated = evaluateTaggedMenu(
+                cachedMenu,
+                activeProfile,
+                [],
+                'firestore',
+              );
+              setActiveTaggedMenu(cachedMenu);
+              setActiveRestaurantLinks(evaluated.groundingLinks);
+              setActiveCacheSource('firestore');
+              setCacheSaveState('saved');
+              setResult(evaluated);
+              setLastSearchedProfileKey(JSON.stringify(activeProfile));
+              void logSearchActivity({
+                mode: 'restaurant',
+                queryText: cachedMenu.restaurantName || targetRestaurant,
+                city: targetCity || cachedMenu.address || '',
+                diet: activeProfile.diet,
+                dairyFree: activeProfile.dairyFree,
+                allergens: activeProfile.allergens,
+                customAllergens: activeProfile.customAllergens,
+                source: 'firestore',
+              });
+              setIsLoading(false);
+              return;
+            }
+          } else if (modeToRun === 'food' && foodCacheId) {
+            const cachedFood = await getCachedFoodSearch(foodCacheId);
+            if (cachedFood) {
+              setActiveTaggedMenu(null);
+              setActiveRestaurantLinks([]);
+              setCacheSaveState('saved');
+              setResult(cachedFood);
+              setLastSearchedProfileKey(JSON.stringify(activeProfile));
+              void logSearchActivity({
+                mode: 'food',
+                queryText: targetFood,
+                city: targetCity,
+                diet: activeProfile.diet,
+                dairyFree: activeProfile.dairyFree,
+                allergens: activeProfile.allergens,
+                customAllergens: activeProfile.customAllergens,
+                source: 'firestore',
+              });
+              setIsLoading(false);
+              return;
+            }
+          } else if (modeToRun === 'city' && cityCacheId) {
+            const cachedCity = await getCachedCitySearch(cityCacheId);
+            if (cachedCity) {
+              setActiveTaggedMenu(null);
+              setActiveRestaurantLinks([]);
+              setCacheSaveState('saved');
+              setResult(cachedCity);
+              setLastSearchedProfileKey(JSON.stringify(activeProfile));
+              void logSearchActivity({
+                mode: 'city',
+                queryText: targetCuisine
+                  ? `${targetCuisine} in ${targetCity}`
+                  : targetCity,
+                city: targetCity,
+                diet: activeProfile.diet,
+                dairyFree: activeProfile.dairyFree,
+                allergens: activeProfile.allergens,
+                customAllergens: activeProfile.customAllergens,
+                source: 'firestore',
+              });
+              setIsLoading(false);
+              return;
+            }
           }
         }
 
@@ -480,6 +753,7 @@ export default function App() {
                 city: targetCity,
                 latLng: effectiveLatLng,
                 profile: activeProfile,
+                forceRefresh: Boolean(overrides?.forceRefresh),
               }
             : modeToRun === 'restaurant'
               ? {
@@ -495,17 +769,39 @@ export default function App() {
                   cuisine: targetCuisine || undefined,
                   latLng: effectiveLatLng,
                   profile: activeProfile,
+                  forceRefresh: Boolean(overrides?.forceRefresh),
                 };
 
-        const response = await fetch(endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
+        const sessionUser = await ensureAnonymousSession();
+        let idToken = sessionUser ? await sessionUser.getIdToken() : null;
+        if (!idToken) {
+          throw new Error(
+            'Unable to verify your session right now. Please refresh the page and try again.',
+          );
+        }
 
-        const data = (await response.json()) as AnySearchResult & { error?: string };
-        if (!response.ok) {
-          throw new Error(data.error || 'Search request failed. Please try again.');
+        const sendSearchRequest = (token: string) =>
+          fetchJsonResilient(endpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-DietGuard-Client': 'web-v1',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify(body),
+          });
+
+        let { response, rawText } = await sendSearchRequest(idToken);
+        if (response.status === 401 && sessionUser) {
+          idToken = await sessionUser.getIdToken(true);
+          ({ response, rawText } = await sendSearchRequest(idToken));
+        }
+
+        const data = safeParseJson<AnySearchResult & { error?: string }>(rawText);
+        if (!response.ok || !data) {
+          throw new Error(
+            data?.error || 'Search request could not be completed. Please try again.',
+          );
         }
 
         if (data.mode === 'restaurant' && data.taggedMenu) {
@@ -527,6 +823,38 @@ export default function App() {
               status === 'saved' || status === 'skipped-fresh' ? 'saved' : 'idle',
             );
           });
+        } else if (data.mode === 'food') {
+          setActiveTaggedMenu(null);
+          setActiveRestaurantLinks([]);
+          setCacheSaveState('idle');
+          setResult({ ...data, cacheSource: 'live', cachedAtMs: Date.now() });
+          setLastSearchedProfileKey(JSON.stringify(activeProfile));
+
+          if (foodCacheId && data.restaurants.length > 0) {
+            void saveCachedFoodSearch(foodCacheId, data, activeProfile).then(
+              (status) => {
+                setCacheSaveState(
+                  status === 'saved' || status === 'skipped-fresh' ? 'saved' : 'idle',
+                );
+              },
+            );
+          }
+        } else if (data.mode === 'city') {
+          setActiveTaggedMenu(null);
+          setActiveRestaurantLinks([]);
+          setCacheSaveState('idle');
+          setResult({ ...data, cacheSource: 'live', cachedAtMs: Date.now() });
+          setLastSearchedProfileKey(JSON.stringify(activeProfile));
+
+          if (cityCacheId && data.restaurants.length > 0) {
+            void saveCachedCitySearch(cityCacheId, data, activeProfile).then(
+              (status) => {
+                setCacheSaveState(
+                  status === 'saved' || status === 'skipped-fresh' ? 'saved' : 'idle',
+                );
+              },
+            );
+          }
         } else {
           setActiveTaggedMenu(null);
           setActiveRestaurantLinks([]);
@@ -563,9 +891,10 @@ export default function App() {
         });
       } catch (err) {
         setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : 'Unable to fetch grounded restaurant data right now.',
+          formatSearchErrorMessage(
+            err,
+            'Unable to fetch grounded restaurant data right now.',
+          ),
         );
       } finally {
         setIsLoading(false);
@@ -586,6 +915,306 @@ export default function App() {
       isLoading,
     ],
   );
+
+  const handleLoadExistingCachedMenu = useCallback(
+    (cachedMenu: CachedRestaurantMenu) => {
+      if (!profile.diet) {
+        setDietSelectionError(true);
+        setErrorMsg('Please select a diet profile in the table above before viewing results.');
+        document.getElementById('diet-profile-bar')?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'start',
+        });
+        return;
+      }
+      const activeProfile = { ...profile, diet: profile.diet };
+      setDietSelectionError(false);
+      setErrorMsg(null);
+      setPendingScanConfirm(null);
+      setScanSaveFeedback(null);
+
+      const evaluated = evaluateTaggedMenu(
+        cachedMenu,
+        activeProfile,
+        [],
+        'firestore',
+      );
+      setActiveTaggedMenu(cachedMenu);
+      setActiveRestaurantLinks(evaluated.groundingLinks);
+      setActiveCacheSource('firestore');
+      setCacheSaveState('saved');
+      setResult(evaluated);
+      setLastSearchedProfileKey(JSON.stringify(activeProfile));
+
+      void logSearchActivity({
+        mode: 'scan',
+        queryText: cachedMenu.restaurantName || restaurantName || 'Saved Menu',
+        city: cachedMenu.address || manualAreaCity.trim() || city.trim(),
+        diet: activeProfile.diet,
+        dairyFree: activeProfile.dairyFree,
+        allergens: activeProfile.allergens,
+        customAllergens: activeProfile.customAllergens,
+        source: 'firestore',
+      });
+    },
+    [profile, restaurantName, manualAreaCity, city],
+  );
+
+  const runMenuScan = useCallback(
+    async (skipSafetyCheck = false) => {
+      if (isLoading) return;
+
+      if (!profile.diet) {
+        setDietSelectionError(true);
+        setErrorMsg('Please select a diet profile in the table above before scanning a menu.');
+        document.getElementById('diet-profile-bar')?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'start',
+        });
+        return;
+      }
+
+      if (scanPhotos.length === 0) {
+        setErrorMsg('Please take or upload at least one photo of a physical menu first.');
+        return;
+      }
+
+      if (!safetyAcknowledgedRef.current && !skipSafetyCheck) {
+        pendingSearchRef.current = { mode: 'scan' };
+        setIsSafetyGateOpen(true);
+        return;
+      }
+
+      const activeProfile = { ...profile, diet: profile.diet };
+      setDietSelectionError(false);
+      setIsLoading(true);
+      setErrorMsg(null);
+      setPendingScanConfirm(null);
+      setScanSaveFeedback(null);
+
+      const effectiveCity =
+        manualAreaCity.trim() ||
+        (areaContext.source === 'auto' || areaContext.source === 'gps'
+          ? areaContext.label
+          : '') ||
+        city.trim();
+
+      try {
+        const sessionUser = await ensureAnonymousSession();
+        let idToken = sessionUser ? await sessionUser.getIdToken() : null;
+        if (!idToken) {
+          throw new Error(
+            'Unable to verify your session right now. Please refresh the page and try again.',
+          );
+        }
+
+        const payload = {
+          images: scanPhotos.map((photo) => ({
+            mimeType: photo.mimeType,
+            data: photo.base64Data,
+          })),
+          restaurantName: selectedBranch?.name || restaurantName.trim() || undefined,
+          city: effectiveCity || undefined,
+          selectedBranch: selectedBranch ?? undefined,
+          profile: activeProfile,
+        };
+
+        const sendScanRequest = (token: string) =>
+          fetchJsonResilient('/api/search/menu-scan', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-DietGuard-Client': 'web-v1',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify(payload),
+          });
+
+        let { response, rawText } = await sendScanRequest(idToken);
+        if (response.status === 401 && sessionUser) {
+          idToken = await sessionUser.getIdToken(true);
+          ({ response, rawText } = await sendScanRequest(idToken));
+        }
+
+        const data = safeParseJson<Partial<MenuScanApiResponse> & { error?: string }>(
+          rawText,
+        );
+        if (!response.ok || !data || !data.result) {
+          throw new Error(
+            data?.error ||
+              'Could not extract dishes from those photos. Please retake in brighter light and try again.',
+          );
+        }
+
+        const scanResult = data.result;
+        setActiveTaggedMenu(scanResult.taggedMenu ?? null);
+        setActiveRestaurantLinks(scanResult.groundingLinks);
+        setActiveCacheSource('camera');
+        setCacheSaveState('idle');
+        setResult(scanResult);
+        setLastSearchedProfileKey(JSON.stringify(activeProfile));
+
+        setScanBatchKey((prev) => prev + 1);
+        setPendingScanConfirm({
+          detectedRestaurantName: data.detectedRestaurantName || '',
+          detectedAddress: data.detectedAddress || '',
+          detectedCuisine: data.detectedCuisine || '',
+          confidence: data.restaurantNameConfidence || 'low',
+          extractedDishCount:
+            data.extractedDishCount || scanResult.taggedMenu?.dishes.length || 0,
+          initialBranch: selectedBranch,
+        });
+
+        setScanPhotos([]);
+
+        void logSearchActivity({
+          mode: 'scan',
+          queryText:
+            scanResult.restaurant.name ||
+            selectedBranch?.name ||
+            restaurantName.trim() ||
+            'Scanned Physical Menu',
+          city: scanResult.restaurant.address || effectiveCity,
+          diet: activeProfile.diet,
+          dairyFree: activeProfile.dairyFree,
+          allergens: activeProfile.allergens,
+          customAllergens: activeProfile.customAllergens,
+          source: 'live',
+        });
+      } catch (err) {
+        setErrorMsg(
+          formatSearchErrorMessage(
+            err,
+            'Unable to scan those menu photos right now. Please try again.',
+          ),
+        );
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [
+      isLoading,
+      profile,
+      scanPhotos,
+      manualAreaCity,
+      areaContext,
+      city,
+      selectedBranch,
+      restaurantName,
+    ],
+  );
+
+  const handleConfirmAndSaveScannedMenu = useCallback(
+    async ({
+      restaurantName: confirmedName,
+      addressOrCity,
+      branch,
+    }: {
+      restaurantName: string;
+      addressOrCity: string;
+      branch: SelectedBranch | null;
+    }) => {
+      if (!activeTaggedMenu || !profile.diet || isSavingScan) return;
+
+      setIsSavingScan(true);
+      setErrorMsg(null);
+      try {
+        const cleanName = confirmedName.trim();
+        const cleanArea = addressOrCity.trim();
+        const menuId = buildMenuCacheId(cleanName, cleanArea, branch?.placeId);
+        const mapsUrl = branch?.placeId
+          ? `https://www.google.com/maps/place/?q=place_id:${encodeURIComponent(branch.placeId)}`
+          : activeTaggedMenu.mapsUrl;
+
+        const updatedMenu: CachedRestaurantMenu = {
+          ...activeTaggedMenu,
+          menuId,
+          restaurantName: cleanName,
+          address: cleanArea,
+          placeId: branch?.placeId ?? activeTaggedMenu.placeId,
+          mapsUrl,
+          menuSource: 'camera',
+          updatedAtMs: Date.now(),
+        };
+
+        const aliasIds = buildCandidateMenuIds(
+          cleanName,
+          cleanArea,
+          branch?.placeId,
+        ).slice(0, 2);
+
+        const saveRes = await saveOrMergeScannedMenu(updatedMenu, aliasIds);
+        const finalMenu = saveRes.mergedMenu ?? updatedMenu;
+        const activeProfile = { ...profile, diet: profile.diet };
+        const evaluated = evaluateTaggedMenu(
+          finalMenu,
+          activeProfile,
+          activeRestaurantLinks,
+          'camera',
+        );
+
+        setActiveTaggedMenu(finalMenu);
+        setResult(evaluated);
+        setLastSearchedProfileKey(JSON.stringify(activeProfile));
+        setRestaurantName(cleanName);
+        if (branch) {
+          setSelectedBranch(branch);
+        }
+
+        if (saveRes.status === 'merged') {
+          setCacheSaveState('saved');
+          setScanSaveFeedback(
+            saveRes.addedCount > 0
+              ? `Merged ${saveRes.addedCount} new dish${saveRes.addedCount === 1 ? '' : 'es'} into ${cleanName} (${saveRes.totalCount} total dishes now shared).`
+              : `Updated ${cleanName} in the shared menu database (${saveRes.totalCount} total dishes).`,
+          );
+        } else if (saveRes.status === 'created') {
+          setCacheSaveState('saved');
+          setScanSaveFeedback(
+            `Saved ${saveRes.totalCount} dishes for ${cleanName} to the shared menu database.`,
+          );
+        } else if (saveRes.status === 'already-covered') {
+          setCacheSaveState('saved');
+          setScanSaveFeedback(
+            `${cleanName} already had these dishes saved—loaded the full ${saveRes.totalCount}-dish shared menu.`,
+          );
+        } else {
+          setErrorMsg(
+            'Could not save to the shared database right now, but your screened results remain available below.',
+          );
+        }
+      } catch {
+        setErrorMsg(
+          'Could not save to the shared database right now, but your screened results remain available below.',
+        );
+      } finally {
+        setIsSavingScan(false);
+      }
+    },
+    [activeTaggedMenu, activeRestaurantLinks, profile, isSavingScan],
+  );
+
+  const handleScanMorePages = useCallback(() => {
+    setActiveMode('scan');
+    setErrorMsg(null);
+    if (result?.mode === 'restaurant') {
+      const targetName = result.restaurant.name;
+      const targetAddress = result.restaurant.address;
+      if (targetName) {
+        setRestaurantName(targetName);
+      }
+      if (activeTaggedMenu?.placeId && targetName) {
+        setSelectedBranch({
+          placeId: activeTaggedMenu.placeId,
+          name: targetName,
+          formattedAddress: targetAddress,
+        });
+      } else if (targetAddress) {
+        setManualAreaCity(targetAddress);
+      }
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [result, activeTaggedMenu]);
 
   const handleUseLocation = () => {
     if (!navigator.geolocation) {
@@ -724,6 +1353,23 @@ export default function App() {
     });
   };
 
+  const handleRefreshSearch = () => {
+    if (!result) return;
+    if (result.mode === 'food') {
+      void runSearch('food', {
+        food: result.foodItem || foodItem,
+        cityVal: result.city || city,
+        forceRefresh: true,
+      });
+    } else if (result.mode === 'city') {
+      void runSearch('city', {
+        cityVal: result.city || city,
+        cuisineVal: result.cuisine ?? cityCuisine,
+        forceRefresh: true,
+      });
+    }
+  };
+
   const handleAcknowledgeSafety = () => {
     safetyAcknowledgedRef.current = true;
     writeStorageFlag(SAFETY_ACK_KEY);
@@ -731,10 +1377,14 @@ export default function App() {
     const pending = pendingSearchRef.current;
     pendingSearchRef.current = null;
     if (pending) {
-      void runSearch(pending.mode, {
-        ...pending.overrides,
-        skipSafetyCheck: true,
-      });
+      if (pending.mode === 'scan') {
+        void runMenuScan(true);
+      } else {
+        void runSearch(pending.mode, {
+          ...pending.overrides,
+          skipSafetyCheck: true,
+        });
+      }
     }
   };
 
@@ -941,9 +1591,14 @@ export default function App() {
         activeMode={activeMode}
         onSelectMode={(mode) => {
           setActiveMode(mode);
-          window.scrollTo({ top: 0, behavior: 'smooth' });
+          if (activeLegalPage) {
+            navigateHome();
+          } else {
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }
         }}
-        onOpenRules={() => setIsRulesModalOpen(true)}
+        onGoHome={navigateHome}
+        onOpenFeedback={() => handleOpenFeedback('header')}
         totalSavedCount={savedRestaurants.length + savedDishes.length}
         onOpenSaved={() => {
           setSavedDrawerTab(
@@ -962,26 +1617,74 @@ export default function App() {
         onOpenAdmin={() => setIsAdminModalOpen(true)}
       />
 
-      <DietProfileBar
-        profile={profile}
-        onChangeProfile={(next) => {
-          setProfile(next);
-          if (next.diet) {
+      {!activeLegalPage ? (
+        <DietProfileBar
+          profile={profile}
+          onChangeProfile={(next) => {
+            const prevPrefs: SavedAllergenPrefs = {
+              allergens: profile.allergens,
+              dairyFree: profile.dairyFree,
+              customAllergens: profile.customAllergens,
+            };
+            const nextPrefs = sanitizeAllergenPrefs({
+              allergens: next.allergens,
+              dairyFree: next.dairyFree,
+              customAllergens: next.customAllergens,
+            });
+            setProfile({
+              diet: next.diet,
+              allergens: nextPrefs.allergens,
+              dairyFree: nextPrefs.dairyFree,
+              customAllergens: nextPrefs.customAllergens,
+            });
+
+            if (!areAllergenPrefsEqual(prevPrefs, nextPrefs)) {
+              allergenPrefsRef.current = nextPrefs;
+              saveLocalAllergenPrefs(nextPrefs);
+              if (googleUser) {
+                void upsertUserProfile(
+                  googleUser,
+                  savedRestaurantsRef.current.length,
+                  savedDishesRef.current.length,
+                  nextPrefs,
+                );
+              }
+            }
+
+            if (next.diet) {
+              setDietSelectionError(false);
+              setErrorMsg((prev) =>
+                prev?.includes('select a diet profile') ? null : prev,
+              );
+            }
+          }}
+          highlightDietSelection={dietSelectionError}
+        />
+      ) : null}
+
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-8">
+        {activeLegalPage ? (
+          <LegalSupportPages
+            page={activeLegalPage}
+            onNavigatePage={navigateToLegalPage}
+            onBackHome={navigateHome}
+            onOpenFeedback={() => handleOpenFeedback('header')}
+          />
+        ) : (
+          <>
+            <SearchWorkspace
+          activeMode={activeMode}
+          onChangeMode={setActiveMode}
+          diet={profile.diet}
+          profile={profile}
+          onSelectDiet={(selectedDiet) => {
+            setProfile((prev) => ({ ...prev, diet: selectedDiet }));
             setDietSelectionError(false);
             setErrorMsg((prev) =>
               prev?.includes('select a diet profile') ? null : prev,
             );
-          }
-        }}
-        onOpenRules={() => setIsRulesModalOpen(true)}
-        highlightDietSelection={dietSelectionError}
-      />
-
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-8">
-        <SearchWorkspace
-          activeMode={activeMode}
-          onChangeMode={setActiveMode}
-          diet={profile.diet}
+          }}
+          onOpenRules={() => setIsRulesModalOpen(true)}
           foodItem={foodItem}
           onChangeFoodItem={setFoodItem}
           restaurantName={restaurantName}
@@ -1006,6 +1709,10 @@ export default function App() {
           onSubmitSearch={() => void runSearch(activeMode)}
           onQuickPreset={handleQuickPreset}
           showIntroPanel={!result && !isLoading}
+          scanPhotos={scanPhotos}
+          onChangeScanPhotos={setScanPhotos}
+          onScanMenu={() => void runMenuScan()}
+          onLoadExistingCachedMenu={handleLoadExistingCachedMenu}
         />
 
         {/* Stale Profile Notice (shown for Find Dish & Explore City; Audit Menu re-filters instantly) */}
@@ -1034,18 +1741,24 @@ export default function App() {
             <div className="flex items-start gap-3">
               <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" aria-hidden="true" />
               <div>
-                <p className="font-semibold">Search could not be completed</p>
+                <p className="font-semibold">
+                  {activeMode === 'scan'
+                    ? 'Menu scan could not be completed'
+                    : 'Search could not be completed'}
+                </p>
                 <p className="text-xs mt-0.5">{errorMsg}</p>
               </div>
             </div>
             <button
               type="button"
-              onClick={() => void runSearch(activeMode)}
-              disabled={isLoading}
-              className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#991B1B] bg-white border border-[#FCA5A5] rounded-lg hover:bg-[#FEE2E2] whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() =>
+                activeMode === 'scan' ? void runMenuScan() : void runSearch(activeMode)
+              }
+              disabled={isLoading || (activeMode === 'scan' && scanPhotos.length === 0)}
+              className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#991B1B] bg-white border border-[#FCA5A5] rounded-lg hover:bg-[#FEE2E2] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-              Retry Search
+              {activeMode === 'scan' ? 'Retry Scan' : 'Retry Search'}
             </button>
           </div>
         ) : null}
@@ -1075,6 +1788,55 @@ export default function App() {
           </div>
         ) : null}
 
+        {/* Post-Scan Restaurant Confirm & Additive Merge Bar */}
+        {!isLoading &&
+        result &&
+        result.mode === 'restaurant' &&
+        pendingScanConfirm ? (
+          <ScanConfirmBar
+            key={scanBatchKey}
+            pending={pendingScanConfirm}
+            defaultCity={
+              manualAreaCity.trim() ||
+              (areaContext.source === 'auto' || areaContext.source === 'gps'
+                ? areaContext.label
+                : '') ||
+              city.trim()
+            }
+            biasLatLng={gpsLatLng ?? areaContext.latLng ?? cityLatLng}
+            isSaving={isSavingScan}
+            saveFeedback={scanSaveFeedback}
+            onConfirmAndSave={(confirmed) =>
+              void handleConfirmAndSaveScannedMenu(confirmed)
+            }
+            onDismissPrivate={() => {
+              setPendingScanConfirm(null);
+              setScanSaveFeedback(null);
+            }}
+            renderRestaurantPicker={({
+              value,
+              onChangeValue,
+              biasLatLng: pickerBias,
+              selectedBranch: pickedBranch,
+              onSelectBranch: onPickBranch,
+              placeholder,
+            }) => (
+              <BranchAutocompleteField
+                id="scan-confirm-restaurant-input"
+                value={value}
+                onChangeValue={onChangeValue}
+                biasLatLng={pickerBias}
+                selectedBranch={pickedBranch}
+                onSelectBranch={(picked) => onPickBranch(picked)}
+                mapsAvailable={Boolean(MAPS_API_KEY)}
+                isLoadingSearch={isSavingScan}
+                placeholder={placeholder}
+                inputBgClass="bg-white"
+              />
+            )}
+          />
+        ) : null}
+
         {/* Grounded Results */}
         {!isLoading && result ? (
           <ResultViews
@@ -1088,19 +1850,88 @@ export default function App() {
               setIsSavedDrawerOpen(true);
             }}
             onRefreshLiveMenu={handleRefreshLiveMenu}
+            onRefreshSearch={handleRefreshSearch}
+            onScanMorePages={handleScanMorePages}
             cacheSaveState={cacheSaveState}
             savedRestaurantIds={savedRestaurantIds}
             onToggleSaveRestaurant={handleToggleSaveRestaurant}
+            onOpenFeedback={() => handleOpenFeedback('results')}
           />
         ) : null}
+          </>
+        )}
       </main>
 
-      <footer className="border-t border-[#E4E7E4] bg-white py-5 px-4 sm:px-6 mt-auto">
-        <div className="max-w-6xl mx-auto flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs text-[#55635B]">
-          <span>DietGuard — Verified Dietary &amp; Allergen Menu Screening</span>
-          <span>
-            Always verify shared fryers, utensils, and recipe updates directly with your server.
-          </span>
+      <footer className="border-t border-[#E4E7E4] bg-white py-6 px-4 sm:px-6 mt-auto">
+        <div className="max-w-6xl mx-auto flex flex-col gap-4 text-xs text-[#55635B]">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <span className="font-medium text-[#3C4A42]">
+              DietGuard — Verified Dietary &amp; Allergen Menu Screening
+            </span>
+            <nav
+              aria-label="Footer navigation"
+              className="flex flex-wrap items-center gap-x-5 gap-y-2 font-medium"
+            >
+              <a
+                href={LEGAL_PAGE_PATHS.privacy}
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateToLegalPage('privacy');
+                }}
+                className={`hover:text-[#14532D] hover:underline whitespace-nowrap ${
+                  activeLegalPage === 'privacy' ? 'text-[#14532D] font-semibold underline' : ''
+                }`}
+              >
+                Privacy Policy
+              </a>
+              <a
+                href={LEGAL_PAGE_PATHS.terms}
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateToLegalPage('terms');
+                }}
+                className={`hover:text-[#14532D] hover:underline whitespace-nowrap ${
+                  activeLegalPage === 'terms' ? 'text-[#14532D] font-semibold underline' : ''
+                }`}
+              >
+                Terms of Use
+              </a>
+              <a
+                href={LEGAL_PAGE_PATHS.dmca}
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateToLegalPage('dmca');
+                }}
+                className={`hover:text-[#14532D] hover:underline whitespace-nowrap ${
+                  activeLegalPage === 'dmca' ? 'text-[#14532D] font-semibold underline' : ''
+                }`}
+              >
+                DMCA Compliance
+              </a>
+              <a
+                href={LEGAL_PAGE_PATHS.support}
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateToLegalPage('support');
+                }}
+                className={`hover:text-[#14532D] hover:underline whitespace-nowrap ${
+                  activeLegalPage === 'support' ? 'text-[#14532D] font-semibold underline' : ''
+                }`}
+              >
+                Support DietGuard
+              </a>
+              <button
+                type="button"
+                onClick={() => handleOpenFeedback('header')}
+                className="font-semibold text-[#14532D] hover:underline whitespace-nowrap cursor-pointer"
+              >
+                Send Feedback
+              </button>
+            </nav>
+          </div>
+          <p className="text-[11px] text-[#6B7770]">
+            Menu data is an informational guide. Always verify shared fryers, utensils, and recipe updates directly with your server.
+          </p>
         </div>
       </footer>
 
@@ -1108,6 +1939,14 @@ export default function App() {
         isOpen={isRulesModalOpen}
         onClose={() => setIsRulesModalOpen(false)}
         profile={profile}
+      />
+
+      <FeedbackModal
+        isOpen={isFeedbackModalOpen}
+        onClose={() => setIsFeedbackModalOpen(false)}
+        entryPoint={feedbackEntryPoint}
+        initialContext={activeFeedbackContext}
+        googleUserEmail={googleUser?.email ?? null}
       />
 
       <SafetyAcknowledgmentModal
@@ -1147,7 +1986,7 @@ export default function App() {
       ) : null}
 
       <WelcomeSyncModal
-        isOpen={isAuthChecked && !googleUser && !welcomeDismissed}
+        isOpen={isAuthChecked && !googleUser && !welcomeDismissed && !activeLegalPage}
         isAuthBusy={isAuthBusy}
         authError={authError}
         onSignIn={() => void handleSignInWithGoogle()}

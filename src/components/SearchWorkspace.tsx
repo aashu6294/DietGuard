@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { useMapsLibrary } from '@vis.gl/react-google-maps';
 import {
+  Ban,
+  BookOpen,
+  Camera,
+  CheckCircle2,
   Compass,
   Loader2,
   LocateFixed,
@@ -14,19 +18,28 @@ import {
   isQuotaExceededError,
   useAutocompleteSuggestions,
 } from '../hooks/useAutocompleteSuggestions';
+import type { PreparedMenuPhoto } from '../lib/imageCompression';
 import {
+  ALLERGEN_OPTIONS,
   DIET_DEFINITIONS,
   type AreaContext,
+  type CachedRestaurantMenu,
+  type DietaryProfile,
   type DietType,
   type LatLngPoint,
   type SearchMode,
   type SelectedBranch,
 } from '../types';
+import { BranchAutocompleteField } from './BranchAutocompleteField';
+import { MenuScanPanel } from './MenuScanPanel';
 
 interface SearchWorkspaceProps {
   activeMode: SearchMode;
   onChangeMode: (mode: SearchMode) => void;
   diet: DietType | null;
+  profile: DietaryProfile;
+  onSelectDiet: (diet: DietType) => void;
+  onOpenRules: () => void;
   foodItem: string;
   onChangeFoodItem: (value: string) => void;
   restaurantName: string;
@@ -51,6 +64,10 @@ interface SearchWorkspaceProps {
   onSubmitSearch: () => void;
   onQuickPreset: (mode: SearchMode, primary: string, cityVal?: string) => void;
   showIntroPanel: boolean;
+  scanPhotos: PreparedMenuPhoto[];
+  onChangeScanPhotos: (photos: PreparedMenuPhoto[]) => void;
+  onScanMenu: () => void;
+  onLoadExistingCachedMenu: (menu: CachedRestaurantMenu) => void;
 }
 
 const TABS: {
@@ -77,6 +94,12 @@ const TABS: {
     tagline: 'Deciding where to eat? Compare 12+ local kitchens by Ready, Tweaks, and Avoid counts.',
     icon: Compass,
   },
+  {
+    id: 'scan',
+    label: 'Scan Menu',
+    tagline: 'At the table? Snap 1–4 photos of the physical menu for instant dish verdicts.',
+    icon: Camera,
+  },
 ];
 
 const PRESET_CUISINES = [
@@ -89,6 +112,33 @@ const PRESET_CUISINES = [
   'American',
   'Middle Eastern',
   'Japanese',
+];
+
+const QUICK_DIET_SUMMARIES: {
+  id: DietType;
+  included: string;
+  excluded: string;
+}[] = [
+  {
+    id: 'lacto-ovo-vegetarian',
+    included: 'Dairy, eggs, vegetables & grains',
+    excluded: 'Meat, poultry, fish, gelatin & animal rennet',
+  },
+  {
+    id: 'lacto-vegetarian',
+    included: 'Dairy (milk, paneer, ghee), veg & grains',
+    excluded: 'Eggs, meat, fish, gelatin & animal rennet',
+  },
+  {
+    id: 'swaminarayan',
+    included: 'Dairy, potatoes, carrots, ginger & spices',
+    excluded: 'Onion, garlic, alliums, eggs, meat & alcohol',
+  },
+  {
+    id: 'jain',
+    included: 'Above-ground veg, lentils, beans & dairy',
+    excluded: 'Root veg (potato, carrot, ginger), onion, garlic & honey',
+  },
 ];
 
 function formatDistance(meters?: number | null): string | null {
@@ -639,6 +689,9 @@ export function SearchWorkspace({
   activeMode,
   onChangeMode,
   diet,
+  profile,
+  onSelectDiet,
+  onOpenRules,
   foodItem,
   onChangeFoodItem,
   restaurantName,
@@ -663,6 +716,10 @@ export function SearchWorkspace({
   onSubmitSearch,
   onQuickPreset,
   showIntroPanel,
+  scanPhotos,
+  onChangeScanPhotos,
+  onScanMenu,
+  onLoadExistingCachedMenu,
 }: SearchWorkspaceProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const [isEditingArea, setIsEditingArea] = useState(false);
@@ -682,6 +739,13 @@ export function SearchWorkspace({
   };
 
   const dietDef = diet ? DIET_DEFINITIONS[diet] : null;
+  const activeExclusionLabels = [
+    ...(profile.dairyFree ? ['All Dairy (milk, butter, ghee, paneer, cheese)'] : []),
+    ...profile.allergens.map(
+      (id) => ALLERGEN_OPTIONS.find((opt) => opt.id === id)?.label || id,
+    ),
+    ...profile.customAllergens,
+  ];
 
   const effectiveAreaLabel = manualAreaCity.trim() || areaContext.label;
   const effectiveAreaSourceNote = manualAreaCity.trim()
@@ -702,42 +766,128 @@ export function SearchWorkspace({
     <div className="space-y-8">
       {/* Main Search Card */}
       <section className="bg-white border border-[#DCE2DD] rounded-xl p-5 sm:p-7">
-        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 mb-5">
-          <div className="max-w-2xl">
-            <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#141B17] tracking-tight">
-              Order safely without reading every menu line by line.
-            </h1>
-            <p className="text-sm sm:text-base text-[#4A554E] mt-1.5">
-              {dietDef ? (
-                <>
-                  Active filter: <span className="font-semibold text-[#141B17]">{dietDef.label}</span> —{' '}
-                  {dietDef.shortDescription}
-                </>
-              ) : (
-                <>
-                  Active filter:{' '}
-                  <span className="font-semibold text-[#141B17]">None selected</span> — pick a diet profile in the table above before searching.
-                </>
-              )}
-            </p>
-          </div>
+        <div className="mb-5">
+          <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#141B17] tracking-tight">
+            Order safely without reading every menu line by line.
+          </h1>
+          <p className="text-sm sm:text-base text-[#4A554E] mt-1.5 max-w-2xl">
+            Every restaurant audit screens ingredients, sauces, broths, and cooking prep against the rules below.
+          </p>
         </div>
 
-        {/* Highlighted Write-Up & 3 Interactive Search Options */}
+        {/* Highlighted Diet Rules Panel (Included vs. Not Included) */}
+        <div
+          id="diet-rules-overview"
+          className="mb-5 rounded-xl bg-[#FAFBF9] border border-[#DCE2DD] p-4 sm:p-5"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <BookOpen className="w-4 h-4 text-[#14532D] shrink-0" aria-hidden="true" />
+                <h2 className="text-sm sm:text-base font-semibold text-[#141B17]">
+                  {dietDef
+                    ? `Diet Rules · ${dietDef.label}`
+                    : 'Diet Rules · What Is Included & Not Included'}
+                </h2>
+              </div>
+              <p className="text-xs sm:text-sm text-[#4A554E] mt-1">
+                {dietDef
+                  ? dietDef.shortDescription
+                  : 'Click a diet below (or in the profile table above) to filter dishes by what is allowed and blocked.'}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={onOpenRules}
+              className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#14532D] bg-white border border-[#B8D4BE] hover:bg-[#F3F8F4] rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            >
+              <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{dietDef ? 'Compare All 4 Diet Rules' : 'View Full Diet Rules'}</span>
+            </button>
+          </div>
+
+          {dietDef ? (
+            <div className="mt-4 pt-4 border-t border-[#E4E7E4] grid grid-cols-1 md:grid-cols-2 gap-4 text-xs sm:text-sm">
+              <div>
+                <p className="font-semibold text-[#15803D] flex items-center gap-1.5 mb-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Included / Allowed</span>
+                </p>
+                <ul className="space-y-1.5 text-[#3C4A42] list-disc pl-4">
+                  {dietDef.allowedHighlights.map((item) => (
+                    <li key={item}>
+                      {profile.dairyFree && /dairy|milk|paneer/i.test(item)
+                        ? `${item} (Dairy excluded because Dairy-Free is ON)`
+                        : item}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div>
+                <p className="font-semibold text-[#B91C1C] flex items-center gap-1.5 mb-2">
+                  <Ban className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Not Included / Strictly Blocked</span>
+                </p>
+                <ul className="space-y-1.5 text-[#3C4A42] list-disc pl-4">
+                  {dietDef.blockedHighlights.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                  {activeExclusionLabels.length > 0 ? (
+                    <li className="font-semibold text-[#991B1B]">
+                      Your extra exclusions: {activeExclusionLabels.join(' · ')}
+                    </li>
+                  ) : null}
+                </ul>
+              </div>
+            </div>
+          ) : (
+            <div className="mt-4 pt-4 border-t border-[#E4E7E4] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {QUICK_DIET_SUMMARIES.map((summary) => {
+                const def = DIET_DEFINITIONS[summary.id];
+                return (
+                  <button
+                    key={summary.id}
+                    type="button"
+                    onClick={() => onSelectDiet(summary.id)}
+                    className="text-left p-3 rounded-lg bg-white border border-[#DCE2DD] hover:border-[#14532D] hover:bg-[#F8FBF9] transition-colors cursor-pointer flex flex-col justify-between gap-2"
+                  >
+                    <span className="text-xs sm:text-sm font-semibold text-[#141B17]">
+                      {def.label}
+                    </span>
+                    <div className="space-y-1.5 text-[11px] sm:text-xs leading-snug">
+                      <p className="text-[#15803D]">
+                        <span className="font-semibold">Included:</span>{' '}
+                        <span className="text-[#3C4A42]">{summary.included}</span>
+                      </p>
+                      <p className="text-[#B91C1C]">
+                        <span className="font-semibold">Not included:</span>{' '}
+                        <span className="text-[#3C4A42]">{summary.excluded}</span>
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Highlighted Write-Up & 4 Interactive Search Options */}
         <div className="mb-5 rounded-xl bg-[#F3F8F4] border border-[#CFE2D3] p-4 sm:p-5">
           <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1 mb-3">
             <h2 className="text-sm sm:text-base font-semibold text-[#14532D]">
               Choose how you want to search
             </h2>
             <p className="text-xs text-[#3C4A42]">
-              Pick one of the three ways below—your diet &amp; allergen rules apply automatically.
+              Pick one of the four ways below—your diet &amp; allergen rules apply automatically.
             </p>
           </div>
 
           <div
             role="tablist"
             aria-label="Search modes"
-            className="grid grid-cols-1 md:grid-cols-3 gap-2.5"
+            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5"
           >
             {TABS.map((tab) => {
               const Icon = tab.icon;
@@ -782,7 +932,44 @@ export function SearchWorkspace({
           </div>
         </div>
 
-        {/* Search Form */}
+        {/* Search Form OR Camera Menu Scan Panel */}
+        {activeMode === 'scan' ? (
+          <MenuScanPanel
+            photos={scanPhotos}
+            onChangePhotos={onChangeScanPhotos}
+            restaurantName={restaurantName}
+            onChangeRestaurantName={onChangeRestaurantName}
+            selectedBranch={selectedBranch}
+            onSelectBranch={(branch) => onSelectBranch(branch, false)}
+            areaContext={areaContext}
+            manualAreaCity={manualAreaCity}
+            mapsAvailable={mapsAvailable}
+            isLoading={isLoading}
+            onScanMenu={onScanMenu}
+            onLoadExistingCachedMenu={onLoadExistingCachedMenu}
+            renderRestaurantPicker={({
+              value,
+              onChangeValue,
+              biasLatLng,
+              selectedBranch: pickedBranch,
+              onSelectBranch: onPickBranch,
+              placeholder,
+            }) => (
+              <BranchAutocompleteField
+                id="scan-restaurant-input"
+                value={value}
+                onChangeValue={onChangeValue}
+                biasLatLng={biasLatLng}
+                selectedBranch={pickedBranch}
+                onSelectBranch={(b) => onPickBranch(b)}
+                mapsAvailable={mapsAvailable}
+                isLoadingSearch={isLoading}
+                placeholder={placeholder}
+                inputBgClass="bg-[#FAFBF9]"
+              />
+            )}
+          />
+        ) : (
         <form onSubmit={handleSubmit} className="grid grid-cols-1 md:grid-cols-12 gap-3">
           {activeMode === 'food' ? (
             <div className="md:col-span-5">
@@ -990,8 +1177,9 @@ export function SearchWorkspace({
             </button>
           </div>
         </form>
+        )}
 
-        {/* Inline Unboxed Area Status + Optional Change Area Drawer for Search by Restaurant */}
+        {/* Inline Unboxed Area Status + Optional Change Area Drawer + Camera Shortcut for Search by Restaurant */}
         {activeMode === 'restaurant' ? (
           <div className="mt-3 space-y-2.5">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#55635B]">
@@ -1012,6 +1200,17 @@ export function SearchWorkspace({
                 className="font-medium text-[#14532D] underline decoration-[#C4CEC6] underline-offset-4 hover:decoration-[#14532D] cursor-pointer"
               >
                 {isEditingArea ? 'Hide area options' : 'Change area'}
+              </button>
+              <span aria-hidden="true" className="text-[#C4CEC6]">
+                ·
+              </span>
+              <button
+                type="button"
+                onClick={() => onChangeMode('scan')}
+                className="inline-flex items-center gap-1 font-medium text-[#14532D] underline decoration-[#C4CEC6] underline-offset-4 hover:decoration-[#14532D] cursor-pointer"
+              >
+                <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Holding the paper menu? Scan it</span>
               </button>
               {selectedBranch?.formattedAddress ? (
                 <>
@@ -1080,7 +1279,8 @@ export function SearchWorkspace({
           </div>
         ) : null}
 
-        {/* Quick Examples Row */}
+        {/* Quick Examples Row (hidden in Scan Paper Menu mode) */}
+        {activeMode !== 'scan' ? (
         <div className="mt-4 pt-3.5 border-t border-[#EDF0ED] flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-[#55635B]">
           <span className="font-medium text-[#3C4A42]">Try an example:</span>
           {activeMode === 'food' ? (
@@ -1179,6 +1379,7 @@ export function SearchWorkspace({
             </>
           ) : null}
         </div>
+        ) : null}
       </section>
 
       {/* Editorial Intro Strip before first search */}

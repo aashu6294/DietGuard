@@ -7,7 +7,7 @@ export type AllergenId =
   | 'wheat-gluten'
   | 'sesame';
 
-export type SearchMode = 'food' | 'restaurant' | 'city';
+export type SearchMode = 'food' | 'restaurant' | 'city' | 'scan';
 
 export interface DietaryProfile {
   diet: DietType | null;
@@ -54,6 +54,8 @@ export interface FoodMatchRestaurant {
   requiredModifications: string;
   crossContactNote: string;
   mapsUrl?: string;
+  googleRating?: number;
+  googleReviewCount?: number;
 }
 
 export interface FoodSearchResponse {
@@ -63,6 +65,8 @@ export interface FoodSearchResponse {
   summary: string;
   restaurants: FoodMatchRestaurant[];
   groundingLinks: GroundingLink[];
+  cacheSource?: 'firestore' | 'live';
+  cachedAtMs?: number;
 }
 
 export interface MenuDishItem {
@@ -111,6 +115,7 @@ export interface CachedRestaurantMenu {
   overview: string;
   placeId?: string;
   mapsUrl?: string;
+  menuSource?: 'web' | 'camera';
   dishes: TaggedMenuDish[];
   expiresAtMs: number;
   updatedAtMs?: number;
@@ -131,8 +136,18 @@ export interface RestaurantSearchResponse {
   doNotOrder: MenuDishItem[];
   groundingLinks: GroundingLink[];
   taggedMenu?: CachedRestaurantMenu;
-  cacheSource?: 'firestore' | 'live';
+  cacheSource?: 'firestore' | 'live' | 'camera';
   cachedAtMs?: number;
+  menuSource?: 'web' | 'camera';
+}
+
+export interface MenuScanApiResponse {
+  result: RestaurantSearchResponse;
+  detectedRestaurantName: string;
+  detectedAddress: string;
+  detectedCuisine: string;
+  restaurantNameConfidence: 'high' | 'medium' | 'low';
+  extractedDishCount: number;
 }
 
 export interface CityDishHighlight {
@@ -156,6 +171,8 @@ export interface CityRestaurantRank {
   notes: string;
   highlightDishes?: CityDishHighlight[];
   mapsUrl?: string;
+  googleRating?: number;
+  googleReviewCount?: number;
 }
 
 export interface CityExploreResponse {
@@ -165,6 +182,8 @@ export interface CityExploreResponse {
   summary: string;
   restaurants: CityRestaurantRank[];
   groundingLinks: GroundingLink[];
+  cacheSource?: 'firestore' | 'live';
+  cachedAtMs?: number;
 }
 
 export interface SelectedDish {
@@ -262,6 +281,38 @@ export interface AdminSearchActivitySummary {
   modeCounts: Record<SearchMode, number>;
   dietCounts: Record<DietType, number>;
   topCities: { city: string; count: number }[];
+}
+
+export type FeedbackCategory = 'ingredient-issue' | 'feature-idea' | 'general';
+
+export type FeedbackEntryPoint = 'results' | 'header';
+
+export interface FeedbackContextPayload {
+  summary: string;
+  mode?: SearchMode;
+  diet?: DietType;
+}
+
+export interface UserFeedbackEntry {
+  id: string;
+  actorUid: string;
+  isGuest: boolean;
+  userEmail?: string;
+  userName?: string;
+  contactEmail?: string;
+  category: FeedbackCategory;
+  message: string;
+  entryPoint: FeedbackEntryPoint;
+  contextSummary?: string;
+  contextMode?: SearchMode;
+  contextDiet?: DietType;
+  createdAtMs: number;
+}
+
+export interface AdminFeedbackSummary {
+  items: UserFeedbackEntry[];
+  totalCount: number;
+  categoryCounts: Record<FeedbackCategory, number>;
 }
 
 export interface DietRuleDefinition {

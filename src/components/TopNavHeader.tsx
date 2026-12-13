@@ -1,10 +1,11 @@
-import { Bookmark, LogIn, LogOut, ShieldCheck } from 'lucide-react';
+import { Bookmark, LogIn, LogOut, MessageSquarePlus, ShieldCheck } from 'lucide-react';
 import type { SearchMode } from '../types';
 
 interface TopNavHeaderProps {
   activeMode: SearchMode;
   onSelectMode: (mode: SearchMode) => void;
-  onOpenRules: () => void;
+  onGoHome?: () => void;
+  onOpenFeedback: () => void;
   totalSavedCount: number;
   onOpenSaved: () => void;
   googleUserEmail: string | null;
@@ -19,7 +20,8 @@ interface TopNavHeaderProps {
 export function TopNavHeader({
   activeMode,
   onSelectMode,
-  onOpenRules,
+  onGoHome,
+  onOpenFeedback,
   totalSavedCount,
   onOpenSaved,
   googleUserEmail,
@@ -39,9 +41,10 @@ export function TopNavHeader({
     <header className="bg-white border-b border-[#E4E7E4]">
       <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
         <a
-          href="#top"
+          href="/"
           onClick={(e) => {
             e.preventDefault();
+            onGoHome?.();
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
           className="font-serif text-lg sm:text-xl font-semibold tracking-tight text-[#141B17] whitespace-nowrap shrink-0"
@@ -88,19 +91,33 @@ export function TopNavHeader({
           </button>
           <button
             type="button"
-            onClick={onOpenRules}
-            className="whitespace-nowrap shrink-0 py-1 font-bold text-[#14532D] border-b-2 border-transparent hover:border-[#14532D] transition-colors duration-150 cursor-pointer"
+            onClick={() => onSelectMode('scan')}
+            className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors duration-150 cursor-pointer ${
+              activeMode === 'scan'
+                ? 'border-[#14532D] text-[#141B17]'
+                : 'border-transparent hover:text-[#141B17]'
+            }`}
           >
-            Dietary Rules
+            Scan Menu
           </button>
         </nav>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenFeedback}
+            title="Share feedback or flag a menu issue"
+            className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 text-xs font-medium text-[#3C4A42] bg-white border border-[#D4DCD5] hover:border-[#14532D] hover:text-[#14532D] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <MessageSquarePlus className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">Feedback</span>
+          </button>
+
           {isAdmin ? (
             <button
               type="button"
               onClick={onOpenAdmin}
-              title="View signed-up users and saved insights"
+              title="View signed-up users, search activity, and feedback"
               className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 text-xs font-semibold text-[#14532D] bg-[#F3F8F4] border border-[#B8D4BE] hover:bg-[#E7F2EA] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />

@@ -19,6 +19,10 @@ import type {
   TopSavedRestaurantStat,
 } from '../types';
 import {
+  sanitizeAllergenPrefs,
+  type SavedAllergenPrefs,
+} from './dietaryPrefs';
+import {
   db,
   handleFirestoreError,
   isVerifiedGoogleUser,
@@ -35,6 +39,7 @@ export async function upsertUserProfile(
   user: User,
   savedCount: number,
   savedDishCount?: number,
+  allergenPrefs?: SavedAllergenPrefs,
 ): Promise<void> {
   if (!isVerifiedGoogleUser(user) || !user.email) return;
   const uid = user.uid;
@@ -48,6 +53,9 @@ export async function upsertUserProfile(
     typeof savedDishCount === 'number' && Number.isFinite(savedDishCount)
       ? Math.max(0, Math.min(200, Math.floor(savedDishCount)))
       : undefined;
+  const safePrefs = allergenPrefs
+    ? sanitizeAllergenPrefs(allergenPrefs)
+    : undefined;
 
   try {
     const snap = await getDoc(ref);
@@ -63,6 +71,11 @@ export async function upsertUserProfile(
       if (safeDishCount !== undefined) {
         createPayload.savedDishCount = safeDishCount;
       }
+      if (safePrefs) {
+        createPayload.allergens = safePrefs.allergens;
+        createPayload.dairyFree = safePrefs.dairyFree;
+        createPayload.customAllergens = safePrefs.customAllergens;
+      }
       await setDoc(ref, createPayload);
     } else {
       const updatePayload: Record<string, unknown> = {
@@ -73,6 +86,11 @@ export async function upsertUserProfile(
       };
       if (safeDishCount !== undefined) {
         updatePayload.savedDishCount = safeDishCount;
+      }
+      if (safePrefs) {
+        updatePayload.allergens = safePrefs.allergens;
+        updatePayload.dairyFree = safePrefs.dairyFree;
+        updatePayload.customAllergens = safePrefs.customAllergens;
       }
       await updateDoc(ref, updatePayload);
     }

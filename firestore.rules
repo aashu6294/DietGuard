@@ -49,6 +49,26 @@ service cloud.firestore {
       return !(field in data) || (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
     }
 
+    function isValidOptionalPresetAllergens(data) {
+      return !('allergens' in data) || (
+        data.allergens is list &&
+        data.allergens.size() <= 5 &&
+        data.allergens.hasOnly(['peanuts', 'tree-nuts', 'soy', 'wheat-gluten', 'sesame'])
+      );
+    }
+
+    function isValidOptionalCustomAllergens(data) {
+      return !('customAllergens' in data) || (
+        data.customAllergens is list &&
+        data.customAllergens.size() <= 10 &&
+        (data.customAllergens.size() == 0 || (
+          data.customAllergens[0] is string &&
+          data.customAllergens[0].size() >= 1 &&
+          data.customAllergens[0].size() <= 40
+        ))
+      );
+    }
+
     function isValidRestaurantMenu(data) {
       return data.keys().hasAll([
           'restaurantName',
@@ -69,6 +89,7 @@ service cloud.firestore {
           'overview',
           'placeId',
           'mapsUrl',
+          'menuSource',
           'dishes',
           'expiresAtMs',
           'createdBy',
@@ -82,7 +103,8 @@ service cloud.firestore {
         data.overview is string && data.overview.size() >= 1 && data.overview.size() <= 600 &&
         isValidOptionalString(data, 'placeId', 160) &&
         isValidOptionalString(data, 'mapsUrl', 500) &&
-        data.dishes is list && data.dishes.size() >= 1 && data.dishes.size() <= 40 &&
+        (!('menuSource' in data) || data.menuSource in ['web', 'camera']) &&
+        data.dishes is list && data.dishes.size() >= 1 && data.dishes.size() <= 80 &&
         data.dishes[0] is map &&
         data.expiresAtMs is int && data.expiresAtMs > 0 &&
         isValidId(data.createdBy) &&
@@ -97,12 +119,72 @@ service cloud.firestore {
         data.expiresAtMs <= request.time.toMillis() + 2592000000;
     }
 
+    function isValidSearchResultCache(data) {
+      return data.keys().hasAll([
+          'mode',
+          'queryLabel',
+          'city',
+          'diet',
+          'dairyFree',
+          'summary',
+          'restaurants',
+          'expiresAtMs',
+          'createdBy',
+          'updatedBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'mode',
+          'queryLabel',
+          'city',
+          'cuisine',
+          'diet',
+          'dairyFree',
+          'summary',
+          'restaurants',
+          'expiresAtMs',
+          'createdBy',
+          'updatedBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.mode in ['food', 'city'] &&
+        data.queryLabel is string && data.queryLabel.size() >= 1 && data.queryLabel.size() <= 160 &&
+        data.city is string && data.city.size() >= 1 && data.city.size() <= 120 &&
+        isValidOptionalString(data, 'cuisine', 80) &&
+        data.diet in ['lacto-ovo-vegetarian', 'lacto-vegetarian', 'swaminarayan', 'jain'] &&
+        data.dairyFree is bool &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 600 &&
+        data.restaurants is list && data.restaurants.size() >= 1 && data.restaurants.size() <= 30 &&
+        data.restaurants[0] is map &&
+        data.expiresAtMs is int && data.expiresAtMs > 0 &&
+        isValidId(data.createdBy) &&
+        isValidId(data.updatedBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isWithinSearchCacheTtl(data) {
+      // Strictly cap Food/City search cache TTL at 15 days (1296000000 ms)
+      return data.expiresAtMs > request.time.toMillis() &&
+        data.expiresAtMs <= request.time.toMillis() + 1296000000;
+    }
+
     function isOwnerRefreshAction() {
       return existing().createdBy == request.auth.uid;
     }
 
     function isExpiredMenuRefreshAction() {
       return existing().expiresAtMs <= request.time.toMillis();
+    }
+
+    function isAdditiveCameraMergeAction() {
+      // Allows any verified session to append newly scanned menu pages without shrinking or hijacking metadata
+      return 'menuSource' in incoming() &&
+        incoming().menuSource == 'camera' &&
+        incoming().dishes.size() > existing().dishes.size() &&
+        incoming().dishes.size() <= 80;
     }
 
     function isValidUserProfile(data) {
@@ -120,6 +202,9 @@ service cloud.firestore {
           'displayName',
           'savedCount',
           'savedDishCount',
+          'allergens',
+          'dairyFree',
+          'customAllergens',
           'createdAt',
           'lastSeenAt'
         ]) &&
@@ -128,6 +213,9 @@ service cloud.firestore {
         data.displayName is string && data.displayName.size() <= 120 &&
         data.savedCount is int && data.savedCount >= 0 && data.savedCount <= 100 &&
         isValidOptionalIntRange(data, 'savedDishCount', 0, 200) &&
+        isValidOptionalPresetAllergens(data) &&
+        (!('dairyFree' in data) || data.dairyFree is bool) &&
+        isValidOptionalCustomAllergens(data) &&
         data.createdAt is timestamp &&
         data.lastSeenAt is timestamp;
     }
@@ -229,7 +317,7 @@ service cloud.firestore {
         data.isGuest is bool &&
         isValidOptionalString(data, 'userEmail', 200) &&
         isValidOptionalString(data, 'userName', 120) &&
-        data.mode in ['food', 'restaurant', 'city'] &&
+        data.mode in ['food', 'restaurant', 'city', 'scan'] &&
         data.queryText is string && data.queryText.size() >= 1 && data.queryText.size() <= 160 &&
         data.city is string && data.city.size() <= 120 &&
         data.diet in ['lacto-ovo-vegetarian', 'lacto-vegetarian', 'swaminarayan', 'jain'] &&
@@ -237,6 +325,43 @@ service cloud.firestore {
         data.allergenCount is int && data.allergenCount >= 0 && data.allergenCount <= 20 &&
         data.allergenSummary is string && data.allergenSummary.size() <= 200 &&
         data.source in ['live', 'firestore'] &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidFeedback(data) {
+      return data.keys().hasAll([
+          'actorUid',
+          'isGuest',
+          'category',
+          'message',
+          'entryPoint',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'actorUid',
+          'isGuest',
+          'userEmail',
+          'userName',
+          'contactEmail',
+          'category',
+          'message',
+          'entryPoint',
+          'contextSummary',
+          'contextMode',
+          'contextDiet',
+          'createdAt'
+        ]) &&
+        isValidId(data.actorUid) &&
+        data.isGuest is bool &&
+        isValidOptionalString(data, 'userEmail', 200) &&
+        isValidOptionalString(data, 'userName', 120) &&
+        isValidOptionalString(data, 'contactEmail', 200) &&
+        data.category in ['ingredient-issue', 'feature-idea', 'general'] &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 1500 &&
+        data.entryPoint in ['results', 'header'] &&
+        isValidOptionalString(data, 'contextSummary', 280) &&
+        (!('contextMode' in data) || data.contextMode in ['food', 'restaurant', 'city', 'scan']) &&
+        (!('contextDiet' in data) || data.contextDiet in ['lacto-ovo-vegetarian', 'lacto-vegetarian', 'swaminarayan', 'jain']) &&
         data.createdAt is timestamp;
     }
 
@@ -263,6 +388,7 @@ service cloud.firestore {
         incoming().updatedBy == request.auth.uid &&
         incoming().updatedAt == request.time &&
         (
+          isAdmin() ||
           (isOwnerRefreshAction() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'restaurantName',
@@ -271,6 +397,7 @@ service cloud.firestore {
               'overview',
               'placeId',
               'mapsUrl',
+              'menuSource',
               'dishes',
               'expiresAtMs',
               'updatedBy',
@@ -284,7 +411,16 @@ service cloud.firestore {
               'overview',
               'placeId',
               'mapsUrl',
+              'menuSource',
               'dishes',
+              'expiresAtMs',
+              'updatedBy',
+              'updatedAt'
+            ])) ||
+          (isAdditiveCameraMergeAction() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'dishes',
+              'menuSource',
               'expiresAtMs',
               'updatedBy',
               'updatedAt'
@@ -293,6 +429,65 @@ service cloud.firestore {
 
       allow delete: if isSignedIn() &&
         isValidId(menuId) &&
+        (existing().createdBy == request.auth.uid || isAdmin());
+    }
+
+    // Shared 14-Day Cache for Search by Food & Explore by City (Non-PII, Single-Doc Get Only)
+    match /searchResultCache/{cacheId} {
+      allow get: if isValidId(cacheId);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        isValidId(cacheId) &&
+        isValidSearchResultCache(incoming()) &&
+        isWithinSearchCacheTtl(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidId(cacheId) &&
+        isValidSearchResultCache(incoming()) &&
+        isWithinSearchCacheTtl(incoming()) &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (isOwnerRefreshAction() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'mode',
+              'queryLabel',
+              'city',
+              'cuisine',
+              'diet',
+              'dairyFree',
+              'summary',
+              'restaurants',
+              'expiresAtMs',
+              'updatedBy',
+              'updatedAt'
+            ])) ||
+          (isExpiredMenuRefreshAction() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'mode',
+              'queryLabel',
+              'city',
+              'cuisine',
+              'diet',
+              'dairyFree',
+              'summary',
+              'restaurants',
+              'expiresAtMs',
+              'updatedBy',
+              'updatedAt'
+            ]))
+        );
+
+      allow delete: if isSignedIn() &&
+        isValidId(cacheId) &&
         (existing().createdBy == request.auth.uid || isAdmin());
     }
 
@@ -319,6 +514,9 @@ service cloud.firestore {
           'displayName',
           'savedCount',
           'savedDishCount',
+          'allergens',
+          'dairyFree',
+          'customAllergens',
           'lastSeenAt'
         ]);
 
@@ -408,6 +606,29 @@ service cloud.firestore {
 
       allow update: if false;
       allow delete: if isValidId(logId) && isAdmin();
+    }
+
+    // Admin-Only User Feedback (Append-Only for Sessions including Guests, Read/Delete for Verified Admin)
+    match /feedback/{feedbackId} {
+      allow get: if isValidId(feedbackId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isSignedIn() &&
+        isValidId(feedbackId) &&
+        isValidFeedback(incoming()) &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        (
+          (incoming().isGuest == true &&
+            !('userEmail' in incoming()) &&
+            !('userName' in incoming())) ||
+          (incoming().isGuest == false &&
+            isVerifiedGoogleAccount() &&
+            (!('userEmail' in incoming()) || incoming().userEmail == request.auth.token.email))
+        );
+
+      allow update: if false;
+      allow delete: if isValidId(feedbackId) && isAdmin();
     }
   }
 }

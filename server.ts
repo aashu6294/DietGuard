@@ -14,20 +14,33 @@ import type {
   DietType,
   FoodSearchResponse,
   GroundingLink,
-  SelectedBranch,
+  MenuScanApiResponse,
 } from './src/types.ts';
 import {
   buildMenuCacheId,
   evaluateTaggedMenu,
   normalizeTaggedDishes,
 } from './src/lib/dietEvaluator.ts';
+import {
+  consumeDailyLiveSearchBudget,
+  locationRateLimitMiddleware,
+  menuScanRateLimitMiddleware,
+  requireSecureSearchRequest,
+  sanitizeDietaryProfile,
+  sanitizeExternalUrl,
+  sanitizeLatLng,
+  sanitizeMenuScanImages,
+  sanitizeSelectedBranch,
+  sanitizeSingleLine,
+  securityHeadersMiddleware,
+} from './serverSecurity.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
-const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
 interface CacheEntry {
@@ -118,9 +131,13 @@ function extractApiErrorInfo(error: unknown): { status: number; message: string 
     };
   }
 
+  const safeStatus = code >= 400 && code < 600 ? code : 500;
   return {
-    status: code >= 400 && code < 600 ? code : 500,
-    message: parsedMessage,
+    status: safeStatus,
+    message:
+      safeStatus >= 500
+        ? 'Unable to complete the search right now. Please try again in a moment.'
+        : parsedMessage,
   };
 }
 
@@ -226,16 +243,7 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-const VALID_DIETS: ReadonlySet<DietType> = new Set([
-  'lacto-ovo-vegetarian',
-  'lacto-vegetarian',
-  'swaminarayan',
-  'jain',
-]);
 
-function isValidDiet(diet: unknown): diet is DietType {
-  return typeof diet === 'string' && VALID_DIETS.has(diet as DietType);
-}
 
 function buildStrictDietaryPolicy(profile: DietaryProfile & { diet: DietType }): string {
   const dietRules: Record<DietType, string> = {
@@ -310,28 +318,30 @@ function extractGroundingLinks(response: unknown): GroundingLink[] {
         }
       | undefined;
 
-    if (maps?.uri && !seen.has(maps.uri)) {
-      seen.add(maps.uri);
+    const safeMapUri = sanitizeExternalUrl(maps?.uri);
+    if (safeMapUri && !seen.has(safeMapUri)) {
+      seen.add(safeMapUri);
       const snippet =
-        maps.placeAnswerSources?.reviewSnippets
+        maps?.placeAnswerSources?.reviewSnippets
           ?.map((s) => s.content || s.text || '')
           .filter(Boolean)
           .slice(0, 1)
           .join(' ') || undefined;
       links.push({
-        title: maps.title || 'Google Maps Place',
-        uri: maps.uri,
+        title: maps?.title || 'Google Maps Place',
+        uri: safeMapUri,
         source: 'maps',
         snippet,
       });
     }
 
     const web = chunk.web as { uri?: string; title?: string } | undefined;
-    if (web?.uri && !seen.has(web.uri)) {
-      seen.add(web.uri);
+    const safeWebUri = sanitizeExternalUrl(web?.uri);
+    if (safeWebUri && !seen.has(safeWebUri)) {
+      seen.add(safeWebUri);
       links.push({
-        title: web.title || web.uri,
-        uri: web.uri,
+        title: web?.title || safeWebUri,
+        uri: safeWebUri,
         source: 'web',
       });
     }
@@ -365,6 +375,24 @@ async function normalizeWithSchema<T>(
   schema: Record<string, unknown>,
   instruction: string,
 ): Promise<T> {
+  // Use fast zero-thinking Flash-Lite first for pure JSON formatting (zero dietary reasoning trade-off)
+  try {
+    const liteFormatted = await ai.models.generateContent({
+      model: FALLBACK_MODEL,
+      contents: `${instruction}\n\nSOURCE DATA:\n${rawAnalysisText}`,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: schema,
+      },
+    });
+    const liteParsed = parseJsonFromText<T>(liteFormatted.text);
+    if (liteParsed) {
+      return liteParsed;
+    }
+  } catch {
+    // Fall through to primary model if Flash-Lite is unavailable
+  }
+
   const formatted = await ai.models.generateContent({
     model: PRIMARY_MODEL,
     contents: `${instruction}\n\nSOURCE DATA:\n${rawAnalysisText}`,
@@ -405,6 +433,51 @@ function sanitizeId(str: string, idx: number): string {
   return `${str.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32)}-${idx}`;
 }
 
+function sanitizeGoogleRating(val: unknown): number | undefined {
+  if (val === null || val === undefined || val === '') return undefined;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 1 || num > 5) return undefined;
+  return Math.round(num * 10) / 10;
+}
+
+function sanitizeGoogleReviewCount(val: unknown): number | undefined {
+  if (val === null || val === undefined || val === '') return undefined;
+  const cleaned = typeof val === 'string' ? val.replace(/,/g, '').trim() : val;
+  const num = Math.round(Number(cleaned));
+  if (!Number.isFinite(num) || num < 1 || num > 1_000_000) return undefined;
+  return num;
+}
+
+function extractGoogleRatingFromMapsText(
+  mapsText: string,
+  restaurantName: string,
+): { googleRating?: number; googleReviewCount?: number } {
+  if (!mapsText || !restaurantName) return {};
+  const needle = restaurantName
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .trim()
+    .slice(0, 14)
+    .trim();
+  if (needle.length < 3) return {};
+
+  const lower = mapsText.toLowerCase();
+  const idx = lower.indexOf(needle);
+  if (idx === -1) return {};
+
+  const snippet = mapsText.slice(idx, Math.min(mapsText.length, idx + 320));
+  const ratingMatch =
+    snippet.match(/\b([1-4](?:\.\d)?|5(?:\.0)?)\s*(?:★|⭐|stars?|\/\s*5(?:\.0)?)/i) ||
+    snippet.match(/rating[:\s]+([1-4](?:\.\d)?|5(?:\.0)?)\b/i);
+  const countMatch =
+    snippet.match(/\(\s*([\d,]{1,9})\s*(?:google\s*)?(?:reviews?|ratings?)?\s*\)/i) ||
+    snippet.match(/\b([\d,]{1,9})\s*(?:google\s*)?(?:reviews?|ratings?)\b/i);
+
+  const googleRating = ratingMatch ? sanitizeGoogleRating(ratingMatch[1]) : undefined;
+  const googleReviewCount = countMatch ? sanitizeGoogleReviewCount(countMatch[1]) : undefined;
+  return { googleRating, googleReviewCount };
+}
+
 function extractClientIp(req: express.Request): string | null {
   const forwarded = req.headers['x-forwarded-for'];
   const raw = Array.isArray(forwarded) ? forwarded[0] : forwarded;
@@ -424,10 +497,21 @@ function extractClientIp(req: express.Request): string | null {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use(securityHeadersMiddleware);
+  const standardJsonParser = express.json({ limit: '64kb' });
+  const menuScanJsonParser = express.json({ limit: '6mb' });
+  app.use((req, res, next) => {
+    if (req.path === '/api/search/menu-scan') {
+      menuScanJsonParser(req, res, next);
+      return;
+    }
+    standardJsonParser(req, res, next);
+  });
 
   // Silent approximate area detection (no browser permission prompt)
-  app.get('/api/location/approx', async (req, res) => {
+  app.get('/api/location/approx', locationRateLimitMiddleware, async (req, res) => {
     try {
       const appEngineCity = String(req.headers['x-appengine-city'] || '').trim();
       const appEngineRegion = String(req.headers['x-appengine-region'] || '').trim();
@@ -493,11 +577,18 @@ async function startServer() {
   });
 
   // Reverse-geocode GPS coordinates to a clean City, State label
-  app.get('/api/location/reverse', async (req, res) => {
+  app.get('/api/location/reverse', locationRateLimitMiddleware, async (req, res) => {
     const lat = Number(req.query.lat);
     const lng = Number(req.query.lng);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-      res.status(400).json({ error: 'Valid lat and lng query parameters are required.' });
+    if (
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      lat < -90 ||
+      lat > 90 ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      res.status(400).json({ error: 'Valid latitude and longitude coordinates are required.' });
       return;
     }
 
@@ -533,33 +624,43 @@ async function startServer() {
   });
 
   // Tab 1: Search by Food Item
-  app.post('/api/search/food', async (req, res) => {
+  app.post('/api/search/food', requireSecureSearchRequest, async (req, res) => {
     try {
-      const { foodItem, city, latLng, profile } = req.body as {
-        foodItem?: string;
-        city?: string;
-        latLng?: { latitude: number; longitude: number };
-        profile?: DietaryProfile;
-      };
+      const body = (req.body || {}) as Record<string, unknown>;
+      const foodItem = sanitizeSingleLine(body.foodItem, 100);
+      const city = sanitizeSingleLine(body.city, 100);
+      const latLng = sanitizeLatLng(body.latLng);
+      const validatedProfile = sanitizeDietaryProfile(body.profile);
 
-      if (!foodItem?.trim() || !city?.trim() || !profile) {
+      if (!foodItem || !city) {
         res.status(400).json({ error: 'Please provide both a food item and a city or zip code.' });
         return;
       }
-      if (!isValidDiet(profile.diet)) {
+      if (!validatedProfile) {
         res.status(400).json({ error: 'Please select a diet profile before searching.' });
         return;
       }
-      const validatedProfile = { ...profile, diet: profile.diet };
 
-      const cacheKey = buildCacheKey('food', [
-        foodItem.trim().toLowerCase(),
-        city.trim().toLowerCase(),
-        profile,
+      const forceRefresh = Boolean(body.forceRefresh);
+      const cacheKey = buildCacheKey('food-v2', [
+        foodItem.toLowerCase(),
+        city.toLowerCase(),
+        validatedProfile,
       ]);
-      const cached = getCached<FoodSearchResponse>(cacheKey);
-      if (cached) {
-        res.json(cached);
+      if (!forceRefresh) {
+        const cached = getCached<FoodSearchResponse>(cacheKey);
+        if (cached) {
+          res.json(cached);
+          return;
+        }
+      }
+
+      const budget = consumeDailyLiveSearchBudget();
+      if (!budget.allowed) {
+        res.setHeader('Retry-After', String(budget.retryAfterSec));
+        res.status(429).json({
+          error: 'DietGuard has reached its daily live search capacity. Please try again later.',
+        });
         return;
       }
 
@@ -567,44 +668,49 @@ async function startServer() {
       const policy = buildStrictDietaryPolicy(validatedProfile);
       const toolConfig = buildRetrievalConfig(latLng);
 
-      // Step 1: Google Maps Grounding (resilient to Maps tool quota limits)
-      const mapsPrompt = `Find 5 to 6 real, currently operating restaurants in or near "${city.trim()}" that serve "${foodItem.trim()}" or closely related dishes that could fit or be adapted for this diner's cuisine style. Include each restaurant's exact name, full street address, neighborhood/distance, and cuisine type.`;
-      const { text: mapsText, links: mapsLinks, hitQuota: mapsHitQuota } =
-        await callMapsGroundingSafe(ai, mapsPrompt, toolConfig);
+      // Run Google Maps place lookup and Google Search dietary audit in parallel (~40-50% faster)
+      const mapsPrompt = `Find 5 to 6 real, currently operating restaurants in or near "${city}" that serve "${foodItem}" or closely related dishes that could fit or be adapted for this diner's cuisine style. Include each restaurant's exact name, full street address, neighborhood/distance, cuisine type, and its current Google Maps star rating (e.g. 4.6/5) and total Google review count if shown.`;
+      const searchPrompt = `You are a culinary dietary safety specialist. Using Google Search, find 5 to 6 real, currently operating restaurants in or near "${city}" and inspect their actual menus/ingredients for "${foodItem}" (or a direct menu equivalent):
 
-      // Step 2: Google Search Grounding for live menu inspection & strict dietary rules
-      const searchPrompt = `You are a culinary dietary safety specialist. Using Google Search, look up real restaurants and their actual menus/ingredients in "${city.trim()}" for "${foodItem.trim()}" (or a direct menu equivalent):
+SOURCE & COPYRIGHT RULE:
+- Prioritize each restaurant's official website and official allergen/nutrition guide first; use public menu directories only as a fallback when no official website menu is published.
+- Write concise, original factual descriptions focusing on ingredients and preparation rather than copying third-party menu copy verbatim.
+- For "googleRating" and "googleReviewCount": include them ONLY if a verified Google rating (1.0–5.0) and Google review count appear in Google search results for that restaurant; otherwise set them to null. Never guess or fabricate ratings.
 
-${mapsText ? `VERIFIED GOOGLE MAPS RESTAURANTS:\n${mapsText}\n` : `Find 5 to 6 real, currently operating restaurants in "${city.trim()}" via Google Search.\n`}
 STRICT DIETARY & ALLERGEN RULES TO ENFORCE:
 ${policy}
 
 TASK:
-Evaluate which real restaurants in "${city.trim()}" serve "${foodItem.trim()}" (or a direct menu equivalent) that is either:
+Evaluate which real restaurants in "${city}" serve "${foodItem}" (or a direct menu equivalent) that is either:
 - "safe": safe as normally prepared on their menu under ALL active rules above, OR
 - "modifiable": can be made safe with explicit, realistic kitchen modifications (list the exact required modifications clearly, e.g. "Ask for no garlic, omit pine nuts, request without Parmesan or verify vegetarian rennet").
 Do NOT include dishes that cannot be adapted safely.
 
 Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching this exact structure:
 {
-  "summary": "2-sentence overview of safe vs modifiable availability for ${foodItem.trim()} in ${city.trim()} under ${profile.diet}.",
+  "summary": "2-sentence overview of safe vs modifiable availability for ${foodItem} in ${city} under ${validatedProfile.diet}.",
   "restaurants": [
     {
       "restaurantName": "Exact real restaurant name",
       "address": "Full street address",
       "cuisine": "Cuisine type",
-      "areaOrDistance": "Neighborhood or area in ${city.trim()}",
+      "areaOrDistance": "Neighborhood or area in ${city}",
       "dishName": "Actual menu dish name",
-      "dishDescription": "Brief menu description of the dish",
+      "dishDescription": "Brief, original factual ingredient summary of the dish",
       "safetyStatus": "safe" or "modifiable",
       "verdictSummary": "Why it passes or what ingredient needs attention",
       "requiredModifications": "Exact kitchen modifications needed (empty string if safe as-is)",
-      "crossContactNote": "Specific shared prep/fryer/cheese rennet or sauce cross-contact note to verify with server"
+      "crossContactNote": "Specific shared prep/fryer/cheese rennet or sauce cross-contact note to verify with server",
+      "googleRating": 4.6,
+      "googleReviewCount": 1240
     }
   ]
 }`;
 
-      const searchResp = await callSearchGroundingWithRetry(ai, searchPrompt, mapsHitQuota);
+      const [{ text: mapsText, links: mapsLinks }, searchResp] = await Promise.all([
+        callMapsGroundingSafe(ai, mapsPrompt, toolConfig),
+        callSearchGroundingWithRetry(ai, searchPrompt, false),
+      ]);
 
       const searchLinks = extractGroundingLinks(searchResp);
       let parsed = parseJsonFromText<{
@@ -620,6 +726,8 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
           verdictSummary: string;
           requiredModifications: string;
           crossContactNote: string;
+          googleRating?: number | null;
+          googleReviewCount?: number | null;
         }>;
       }>(searchResp.text);
 
@@ -639,6 +747,8 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
                 verdictSummary: string;
                 requiredModifications: string;
                 crossContactNote: string;
+                googleRating?: number | null;
+                googleReviewCount?: number | null;
               }>;
             }>(
               ai,
@@ -662,6 +772,8 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
                         verdictSummary: { type: Type.STRING },
                         requiredModifications: { type: Type.STRING },
                         crossContactNote: { type: Type.STRING },
+                        googleRating: { type: Type.NUMBER },
+                        googleReviewCount: { type: Type.INTEGER },
                       },
                     },
                   },
@@ -672,26 +784,33 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
 
       const payload: FoodSearchResponse = {
         mode: 'food',
-        foodItem: foodItem.trim(),
-        city: city.trim(),
-        summary: resolved.summary || `Verified results for ${foodItem.trim()} in ${city.trim()}.`,
+        foodItem,
+        city,
+        summary: resolved.summary || `Verified results for ${foodItem} in ${city}.`,
         restaurants: (resolved.restaurants || []).map((r, idx) => {
           const matchingMap = mapsLinks.find((m) =>
             m.title.toLowerCase().includes(r.restaurantName.toLowerCase().slice(0, 10)),
           );
+          const mapsFallback = extractGoogleRatingFromMapsText(mapsText, r.restaurantName);
+          const googleRating = sanitizeGoogleRating(r.googleRating) ?? mapsFallback.googleRating;
+          const googleReviewCount =
+            sanitizeGoogleReviewCount(r.googleReviewCount) ?? mapsFallback.googleReviewCount;
+
           return {
             id: sanitizeId(`${r.restaurantName}-${r.dishName}`, idx),
             restaurantName: r.restaurantName,
             address: r.address,
             cuisine: r.cuisine || 'Restaurant',
-            areaOrDistance: r.areaOrDistance || city.trim(),
+            areaOrDistance: r.areaOrDistance || city,
             dishName: r.dishName,
             dishDescription: r.dishDescription,
             safetyStatus: r.safetyStatus === 'safe' ? 'safe' : 'modifiable',
             verdictSummary: r.verdictSummary,
             requiredModifications: r.requiredModifications || '',
             crossContactNote: r.crossContactNote || 'Confirm shared prep surfaces and utensils with your server.',
-            mapsUrl: matchingMap?.uri,
+            mapsUrl: sanitizeExternalUrl(matchingMap?.uri),
+            ...(googleRating !== undefined ? { googleRating } : {}),
+            ...(googleReviewCount !== undefined ? { googleReviewCount } : {}),
           };
         }),
         groundingLinks: [...mapsLinks, ...searchLinks],
@@ -707,32 +826,30 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
   });
 
   // Tab 2: Search by Restaurant (returns diet-agnostic ingredient-tagged menu + deterministic evaluation)
-  app.post('/api/search/restaurant', async (req, res) => {
+  app.post('/api/search/restaurant', requireSecureSearchRequest, async (req, res) => {
     try {
-      const { restaurantName, city, latLng, selectedBranch, profile, forceRefresh } = req.body as {
-        restaurantName?: string;
-        city?: string;
-        latLng?: { latitude: number; longitude: number };
-        selectedBranch?: SelectedBranch;
-        profile?: DietaryProfile;
-        forceRefresh?: boolean;
-      };
+      const body = (req.body || {}) as Record<string, unknown>;
+      const restaurantName = sanitizeSingleLine(body.restaurantName, 140);
+      const city = sanitizeSingleLine(body.city, 100);
+      const latLng = sanitizeLatLng(body.latLng);
+      const selectedBranch = sanitizeSelectedBranch(body.selectedBranch);
+      const validatedProfile = sanitizeDietaryProfile(body.profile);
+      const forceRefresh = Boolean(body.forceRefresh);
 
       const targetName = (selectedBranch?.name || restaurantName || '').trim();
-      if (!targetName || !profile) {
+      if (!targetName) {
         res.status(400).json({ error: 'Please provide a restaurant name.' });
         return;
       }
-      if (!isValidDiet(profile.diet)) {
+      if (!validatedProfile) {
         res.status(400).json({ error: 'Please select a diet profile before searching.' });
         return;
       }
-      const validatedProfile = { ...profile, diet: profile.diet };
 
       const branchCoords = selectedBranch?.latLng ?? latLng;
       const targetLocationText =
-        selectedBranch?.formattedAddress?.trim() ||
-        city?.trim() ||
+        selectedBranch?.formattedAddress ||
+        city ||
         (branchCoords
           ? `near coordinates ${branchCoords.latitude.toFixed(4)}, ${branchCoords.longitude.toFixed(4)}`
           : 'nearest operating branch');
@@ -761,14 +878,22 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
         }
       }
 
+      const budget = consumeDailyLiveSearchBudget();
+      if (!budget.allowed) {
+        res.setHeader('Retry-After', String(budget.retryAfterSec));
+        res.status(429).json({
+          error: 'DietGuard has reached its daily live search capacity. Please try again later.',
+        });
+        return;
+      }
+
       const ai = getAiClient();
       const toolConfig = buildRetrievalConfig(branchCoords);
 
-      // Step 1: Google Maps Grounding (skip if branch was already verified via Places Autocomplete)
-      const hasVerifiedBranch = Boolean(selectedBranch?.formattedAddress?.trim());
+      // Step 1 & 2: Skip Maps lookup if branch was already verified via Places Autocomplete; otherwise run Maps + Search in parallel
+      const hasVerifiedBranch = Boolean(selectedBranch?.formattedAddress);
       let mapsText = '';
       let mapsLinks: GroundingLink[] = [];
-      let mapsHitQuota = false;
 
       if (hasVerifiedBranch && selectedBranch) {
         mapsText = `Verified Restaurant Branch: ${targetName} at ${selectedBranch.formattedAddress}`;
@@ -781,16 +906,10 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
             },
           ];
         }
-      } else {
-        const mapsPrompt = `Locate the nearest operating branch of "${targetName}" ${city?.trim() ? `in or near "${city.trim()}"` : branchCoords ? `nearest to coordinates (${branchCoords.latitude}, ${branchCoords.longitude})` : ''} on Google Maps. Provide its official name, full street address, cuisine style, and brief summary.`;
-        const mapsResult = await callMapsGroundingSafe(ai, mapsPrompt, toolConfig);
-        mapsText = mapsResult.text;
-        mapsLinks = mapsResult.links;
-        mapsHitQuota = mapsResult.hitQuota;
       }
 
-      // Step 2: Google Search Grounding to fetch actual menu items and produce accurate, diet-agnostic ingredient tags
-      const searchPrompt = `You are a culinary ingredient & allergen menu auditor. Using Google Search, look up the real current menu, vegetarian/vegan options, allergen/ingredient guide, and verified street address of "${targetName}" (${targetLocationText}).
+      const searchPrompt = `You are a culinary ingredient & allergen menu auditor. Using Google Search, look up the real current menu, vegetarian/vegan options, official allergen/ingredient guide, and verified street address of "${targetName}" (${targetLocationText}).
+Prioritize the restaurant's official website and official allergen/nutrition guide first; use public menu listings only as a fallback when no official website menu is published. Write concise, original factual ingredient summaries in "description" instead of copying third-party marketing text verbatim.
 
 ${mapsText ? `GOOGLE MAPS PLACE DETAILS:\n${mapsText}\n` : ''}
 TASK:
@@ -836,7 +955,7 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
     {
       "dishName": "Exact dish name from menu",
       "category": "Appetizer / Main / Bread / Side / Dessert",
-      "description": "Brief menu description",
+      "description": "Brief, original factual ingredient summary",
       "ingredients": ["key ingredient 1", "key ingredient 2"],
       "contains": {
         "meatOrPoultry": false,
@@ -863,7 +982,19 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
   ]
 }`;
 
-      const searchResp = await callSearchGroundingWithRetry(ai, searchPrompt, mapsHitQuota);
+      let searchResp;
+      if (hasVerifiedBranch) {
+        searchResp = await callSearchGroundingWithRetry(ai, searchPrompt, false);
+      } else {
+        const mapsPrompt = `Locate the nearest operating branch of "${targetName}" ${city ? `in or near "${city}"` : branchCoords ? `nearest to coordinates (${branchCoords.latitude}, ${branchCoords.longitude})` : ''} on Google Maps. Provide its official name, full street address, cuisine style, and brief summary.`;
+        const [mapsResult, parallelSearchResp] = await Promise.all([
+          callMapsGroundingSafe(ai, mapsPrompt, toolConfig),
+          callSearchGroundingWithRetry(ai, searchPrompt, false),
+        ]);
+        mapsText = mapsResult.text;
+        mapsLinks = mapsResult.links;
+        searchResp = parallelSearchResp;
+      }
       const searchLinks = extractGroundingLinks(searchResp);
 
       type RawTaggedResponse = {
@@ -937,8 +1068,8 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
       const resolvedName = (resolved.restaurant?.name || targetName).trim();
       const resolvedAddress = (
         resolved.restaurant?.address ||
-        selectedBranch?.formattedAddress?.trim() ||
-        city?.trim() ||
+        selectedBranch?.formattedAddress ||
+        city ||
         'Nearest operating branch'
       ).trim();
       const normalizedDishes = normalizeTaggedDishes(resolved.dishes);
@@ -946,7 +1077,7 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
       const taggedMenu: CachedRestaurantMenu = {
         menuId: buildMenuCacheId(
           resolvedName,
-          city?.trim() || resolvedAddress,
+          city || resolvedAddress,
           selectedBranch?.placeId,
         ),
         restaurantName: resolvedName,
@@ -957,7 +1088,7 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
           'Menu ingredients audited for dietary and allergen compatibility.'
         ).trim(),
         placeId: selectedBranch?.placeId,
-        mapsUrl: mapsLinks[0]?.uri,
+        mapsUrl: sanitizeExternalUrl(mapsLinks[0]?.uri),
         dishes: normalizedDishes,
         expiresAtMs: Math.floor(Date.now() + 29 * 24 * 60 * 60 * 1000),
         updatedAtMs: Date.now(),
@@ -976,68 +1107,74 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
   });
 
   // Tab 3: Explore by City
-  app.post('/api/search/city', async (req, res) => {
+  app.post('/api/search/city', requireSecureSearchRequest, async (req, res) => {
     try {
-      const { city, cuisine, latLng, profile } = req.body as {
-        city?: string;
-        cuisine?: string;
-        latLng?: { latitude: number; longitude: number };
-        profile?: DietaryProfile;
-      };
+      const body = (req.body || {}) as Record<string, unknown>;
+      const city = sanitizeSingleLine(body.city, 100);
+      const normalizedCuisine = sanitizeSingleLine(body.cuisine, 60);
+      const latLng = sanitizeLatLng(body.latLng);
+      const validatedProfile = sanitizeDietaryProfile(body.profile);
 
-      if (!city?.trim() || !profile) {
+      if (!city) {
         res.status(400).json({ error: 'Please provide a city or zip code.' });
         return;
       }
-      if (!isValidDiet(profile.diet)) {
+      if (!validatedProfile) {
         res.status(400).json({ error: 'Please select a diet profile before searching.' });
         return;
       }
-      const validatedProfile = { ...profile, diet: profile.diet };
-      const normalizedCuisine = (cuisine || '').trim();
 
-      const cacheKey = buildCacheKey('city-v2-counts', [
-        city.trim().toLowerCase(),
+      const forceRefresh = Boolean(body.forceRefresh);
+      const cacheKey = buildCacheKey('city-v3-reviews', [
+        city.toLowerCase(),
         normalizedCuisine.toLowerCase(),
         validatedProfile,
       ]);
-      const cached = getCached<CityExploreResponse>(cacheKey);
-      if (cached) {
-        res.json(cached);
+      if (!forceRefresh) {
+        const cached = getCached<CityExploreResponse>(cacheKey);
+        if (cached) {
+          res.json(cached);
+          return;
+        }
+      }
+
+      const budget = consumeDailyLiveSearchBudget();
+      if (!budget.allowed) {
+        res.setHeader('Retry-After', String(budget.retryAfterSec));
+        res.status(429).json({
+          error: 'DietGuard has reached its daily live search capacity. Please try again later.',
+        });
         return;
       }
 
       const ai = getAiClient();
       const policy = buildStrictDietaryPolicy(validatedProfile);
       const toolConfig = buildRetrievalConfig(latLng);
-
-      // Step 1: Google Maps Grounding (resilient to Maps tool quota limits)
-      const mapsPrompt = normalizedCuisine
-        ? `Find 12 to 15 real, well-known ${normalizedCuisine} restaurants in "${city.trim()}". Provide exact names, street addresses, and cuisine styles.`
-        : `Find 12 to 15 real, well-known restaurants in "${city.trim()}" across varied cuisines (including pure vegetarian / Indian / Swaminarayan / Jain-friendly kitchens if present in the city, plus Mediterranean, Italian, Thai, Mexican, and American restaurants). Provide exact names, street addresses, and cuisine styles.`;
-      const { text: mapsText, links: mapsLinks, hitQuota: mapsHitQuota } =
-        await callMapsGroundingSafe(ai, mapsPrompt, toolConfig);
-
       const cuisineScopeLabel = normalizedCuisine ? `${normalizedCuisine} ` : '';
 
-      // Step 2: Google Search Grounding to estimate Ready / Tweaks / Avoid dish counts for 12–15 restaurants
-      const searchPrompt = `You are a dietary dining analyst. Using Google Search, inspect 12 to 15 real ${cuisineScopeLabel}restaurants and their menus in "${city.trim()}" and rank them by how well they fit the user's exact dietary and allergen profile.
+      // Run Google Maps place lookup and Google Search dietary ranking in parallel (~40-50% faster)
+      const mapsPrompt = normalizedCuisine
+        ? `Find 12 to 15 real, well-known ${normalizedCuisine} restaurants in "${city}". Provide exact names, street addresses, cuisine styles, and each restaurant's Google Maps star rating (e.g. 4.6/5) and total Google review count if shown.`
+        : `Find 12 to 15 real, well-known restaurants in "${city}" across varied cuisines (including pure vegetarian / Indian / Swaminarayan / Jain-friendly kitchens if present in the city, plus Mediterranean, Italian, Thai, Mexican, and American restaurants). Provide exact names, street addresses, cuisine styles, and each restaurant's Google Maps star rating (e.g. 4.6/5) and total Google review count if shown.`;
 
-${mapsText ? `VERIFIED GOOGLE MAPS RESTAURANTS IN ${city.trim()}:\n${mapsText}\n` : `Find 12 to 15 real ${cuisineScopeLabel}restaurants in "${city.trim()}" via Google Search.\n`}
+      const searchPrompt = `You are a dietary dining analyst. Using Google Search, find and inspect 12 to 15 real, well-known ${cuisineScopeLabel}restaurants and their menus in "${city}" and rank them by how well they fit the user's exact dietary and allergen profile.
+Prioritize each restaurant's official website and official allergen/nutrition guide first (falling back to public menu listings only when no official menu is published), and write concise, original factual notes.
+For "googleRating" and "googleReviewCount": include them ONLY if a verified Google rating (1.0–5.0) and Google review count appear in Google search results for that restaurant; otherwise set them to null. Never guess or fabricate ratings.
+
 STRICT DIETARY & ALLERGEN RULES TO ENFORCE:
 ${policy}
 
 TASK:
-Evaluate 12 to 15 real ${cuisineScopeLabel}restaurants in "${city.trim()}". Do NOT list individual dish names. Instead, for each restaurant provide accurate, honest integer counts across their typical menu mains/entrees:
+Evaluate 12 to 15 real ${cuisineScopeLabel}restaurants in "${city}". Do NOT list individual dish names. Instead, for each restaurant provide accurate, honest integer counts across their typical menu mains/entrees:
 - "readyCount": number of menu mains that are naturally safe as-is under ALL rules above.
 - "tweaksCount": number of menu mains that become safe ONLY with realistic kitchen modifications (omitting garnish/cheese/garlic/sauce, etc.).
 - "avoidCount": number of popular menu mains to avoid (meat/seafood, pre-simmered blocked bases, blocked root vegetables/eggs/allergens).
-Include a realistic mix across ${normalizedCuisine ? `local ${normalizedCuisine} kitchens` : 'the city'}—highlight top 8+ safe-option kitchens if they exist in "${city.trim()}", mid-tier spots, and caution spots with 0–1 safe options.
+Include a realistic mix across ${normalizedCuisine ? `local ${normalizedCuisine} kitchens` : 'the city'}—highlight top 8+ safe-option kitchens if they exist in "${city}", mid-tier spots, and caution spots with 0–1 safe options.
 Sort the array descending by (readyCount + tweaksCount), breaking ties by readyCount descending.
 
 Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching this structure:
 {
-  "summary": "2-sentence overview of ${cuisineScopeLabel}dining options in ${city.trim()} for ${validatedProfile.diet}.",
+  "summary": "2-sentence overview of ${cuisineScopeLabel}dining options in ${city} for ${validatedProfile.diet}.",
   "restaurants": [
     {
       "restaurantName": "Exact real restaurant name",
@@ -1046,12 +1183,17 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
       "readyCount": 8,
       "tweaksCount": 4,
       "avoidCount": 3,
-      "notes": "1 concise sentence on why this kitchen scores this way"
+      "notes": "1 concise sentence on why this kitchen scores this way",
+      "googleRating": 4.6,
+      "googleReviewCount": 1240
     }
   ]
 }`;
 
-      const searchResp = await callSearchGroundingWithRetry(ai, searchPrompt, mapsHitQuota);
+      const [{ text: mapsText, links: mapsLinks }, searchResp] = await Promise.all([
+        callMapsGroundingSafe(ai, mapsPrompt, toolConfig),
+        callSearchGroundingWithRetry(ai, searchPrompt, false),
+      ]);
       const searchLinks = extractGroundingLinks(searchResp);
 
       type RawCityRestaurant = {
@@ -1064,6 +1206,8 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
         safeMainDishCount?: number;
         modifiableMainDishCount?: number;
         notes: string;
+        googleRating?: number | null;
+        googleReviewCount?: number | null;
       };
 
       const parsed = parseJsonFromText<{
@@ -1096,6 +1240,8 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
                         tweaksCount: { type: Type.INTEGER },
                         avoidCount: { type: Type.INTEGER },
                         notes: { type: Type.STRING },
+                        googleRating: { type: Type.NUMBER },
+                        googleReviewCount: { type: Type.INTEGER },
                       },
                     },
                   },
@@ -1126,6 +1272,11 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
           const matchingMap = mapsLinks.find((m) =>
             m.title.toLowerCase().includes(r.restaurantName.toLowerCase().slice(0, 10)),
           );
+          const mapsFallback = extractGoogleRatingFromMapsText(mapsText, r.restaurantName);
+          const googleRating = sanitizeGoogleRating(r.googleRating) ?? mapsFallback.googleRating;
+          const googleReviewCount =
+            sanitizeGoogleReviewCount(r.googleReviewCount) ?? mapsFallback.googleReviewCount;
+
           return {
             id: sanitizeId(r.restaurantName, idx),
             restaurantName: r.restaurantName,
@@ -1138,7 +1289,9 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
             modifiableMainDishCount: tweaksCount,
             badgeTier,
             notes: r.notes || '',
-            mapsUrl: matchingMap?.uri,
+            mapsUrl: sanitizeExternalUrl(matchingMap?.uri),
+            ...(googleRating !== undefined ? { googleRating } : {}),
+            ...(googleReviewCount !== undefined ? { googleReviewCount } : {}),
           };
         })
         .sort(
@@ -1148,11 +1301,11 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
 
       const payload: CityExploreResponse = {
         mode: 'city',
-        city: city.trim(),
+        city,
         cuisine: normalizedCuisine || undefined,
         summary:
           resolved.summary ||
-          `Ranked ${ranked.length} ${cuisineScopeLabel}restaurants in ${city.trim()} by Ready, Tweaks, and Avoid dish counts.`,
+          `Ranked ${ranked.length} ${cuisineScopeLabel}restaurants in ${city} by Ready, Tweaks, and Avoid dish counts.`,
         restaurants: ranked,
         groundingLinks: [...mapsLinks, ...searchLinks],
       };
@@ -1165,6 +1318,260 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
       res.status(info.status).json({ error: info.message });
     }
   });
+
+  // Tab 4: Scan Physical Menu Photos (Gemini Vision -> 14-flag ingredient tagging -> instant local evaluation)
+  app.post(
+    '/api/search/menu-scan',
+    requireSecureSearchRequest,
+    menuScanRateLimitMiddleware,
+    async (req, res) => {
+      try {
+        const body = (req.body || {}) as Record<string, unknown>;
+        const images = sanitizeMenuScanImages(body.images);
+        const validatedProfile = sanitizeDietaryProfile(body.profile);
+        const hintRestaurantName = sanitizeSingleLine(body.restaurantName, 140);
+        const hintCity = sanitizeSingleLine(body.city, 100);
+        const selectedBranch = sanitizeSelectedBranch(body.selectedBranch);
+
+        if (!images) {
+          res.status(400).json({
+            error:
+              'Please add 1 to 4 clear menu photos (JPEG, PNG, or WebP) before scanning.',
+          });
+          return;
+        }
+        if (!validatedProfile) {
+          res.status(400).json({
+            error: 'Please select a diet profile above before scanning a menu.',
+          });
+          return;
+        }
+
+        const budget = consumeDailyLiveSearchBudget();
+        if (!budget.allowed) {
+          res.setHeader('Retry-After', String(budget.retryAfterSec));
+          res.status(429).json({
+            error:
+              'DietGuard has reached its daily live scan capacity. Please try again later.',
+          });
+          return;
+        }
+
+        const ai = getAiClient();
+        const hintLine = selectedBranch?.name || hintRestaurantName
+          ? `Optional diner hint: restaurant may be "${selectedBranch?.name || hintRestaurantName}"${selectedBranch?.formattedAddress || hintCity ? ` in/near "${selectedBranch?.formattedAddress || hintCity}"` : ''}.`
+          : 'No restaurant name was typed yet—detect the restaurant name, address, and cuisine ONLY if clearly printed on the menu image(s).';
+
+        const visionPrompt = `You are a culinary menu OCR & allergen auditing specialist. Inspect the ${images.length} uploaded photo(s).
+${hintLine}
+
+STEP 1 — VALIDITY CHECK:
+Determine whether these photo(s) actually show a readable restaurant/cafe/catering food or drink menu.
+- If the photo(s) are NOT a menu (e.g., blank, scenery, face, receipt without menu dishes, or completely blurry/unreadable), set "isMenuImage": false, provide a short polite "rejectionReason", and return an empty "dishes" array.
+
+STEP 2 — EXTRACT RESTAURANT METADATA:
+- "detectedRestaurantName": exact restaurant name printed on the menu (or "" if not visibly printed).
+- "detectedAddress": street address or city printed on the menu (or "" if not printed).
+- "detectedCuisine": primary cuisine type inferred from the menu (e.g., "Indian", "Italian", "Thai", "American", "Mexican", "Cafe").
+- "restaurantNameConfidence": "high" if clearly printed as a header/logo on the menu, "medium" if partially visible, "low" if not printed.
+- "overview": 1–2 concise sentences summarizing how vegetarian/custom-prep/allergen-friendly these scanned menu pages appear.
+
+STEP 3 — EXTRACT & TAG EVERY READABLE DISH ACROSS ALL PHOTOS (up to 70 dishes, skip duplicates across overlapping photos):
+For EACH readable dish:
+- "dishName": exact dish name as printed on the menu.
+- "category": exact menu section heading (e.g., "Appetizers", "Mains", "Flatbreads", "Sides", "Desserts").
+- "description": printed description/ingredients from the menu (concise).
+- "ingredients": array of key visible AND standard-recipe hidden ingredients.
+- Be honest about real restaurant culinary prep even when a printed menu omits hidden bases:
+  * Standard Indian curries/gravies/samosas/chutneys typically contain onion, garlic, ginger, or potato unless the menu explicitly states Jain / Swaminarayan / No Onion-Garlic.
+  * Traditional Pad Thai / Thai curries often contain fish sauce or shrimp paste; pesto uses pine nuts + garlic + Parmigiano-Reggiano (animal rennet); mayo/aioli/ranch/brioche/tiramisu contain eggs; naan/roti/pasta/soy sauce contain wheat/gluten.
+  * Do NOT confuse an optional side dressing/cheese garnish with the core dish—tag it in "contains" AND add that flag to "modifiableFlags" with a concrete tip in "modificationTips" (e.g., "Order without Parmesan garnish" or "Hold the side ranch dressing").
+- Tag ALL 14 boolean flags in "contains":
+  meatOrPoultry, fishOrSeafood, eggs, dairy, animalRennetOrGelatin, alliums, alcoholOrWineVinegar, rootVegetables, honeyOrFigs, peanuts, treeNuts, soy, wheatOrGluten, sesame.
+- "modifiableFlags": ONLY true flags in "contains" that the kitchen can realistically omit or substitute on order. NEVER mark pre-simmered core ingredients (batch onion-garlic curry base, meat in a meat entree, potato inside samosa) as modifiable.
+- "modificationTips": object mapping each flag in "modifiableFlags" to a short actionable server request.
+- "notes": 1 short sentence of practical ordering insight (e.g., "Printed as vegan/GF; confirm shared fryer" or "Traditional curry base typically includes onion, garlic & ginger").`;
+
+        const boolProps = {
+          meatOrPoultry: { type: Type.BOOLEAN },
+          fishOrSeafood: { type: Type.BOOLEAN },
+          eggs: { type: Type.BOOLEAN },
+          dairy: { type: Type.BOOLEAN },
+          animalRennetOrGelatin: { type: Type.BOOLEAN },
+          alliums: { type: Type.BOOLEAN },
+          alcoholOrWineVinegar: { type: Type.BOOLEAN },
+          rootVegetables: { type: Type.BOOLEAN },
+          honeyOrFigs: { type: Type.BOOLEAN },
+          peanuts: { type: Type.BOOLEAN },
+          treeNuts: { type: Type.BOOLEAN },
+          soy: { type: Type.BOOLEAN },
+          wheatOrGluten: { type: Type.BOOLEAN },
+          sesame: { type: Type.BOOLEAN },
+        };
+
+        const responseSchema = {
+          type: Type.OBJECT,
+          properties: {
+            isMenuImage: { type: Type.BOOLEAN },
+            rejectionReason: { type: Type.STRING },
+            detectedRestaurantName: { type: Type.STRING },
+            detectedAddress: { type: Type.STRING },
+            detectedCuisine: { type: Type.STRING },
+            restaurantNameConfidence: { type: Type.STRING },
+            overview: { type: Type.STRING },
+            dishes: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  dishName: { type: Type.STRING },
+                  category: { type: Type.STRING },
+                  description: { type: Type.STRING },
+                  ingredients: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  contains: { type: Type.OBJECT, properties: boolProps },
+                  modifiableFlags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  modificationTips: { type: Type.OBJECT },
+                  notes: { type: Type.STRING },
+                },
+              },
+            },
+          },
+          required: ['isMenuImage', 'dishes'],
+        };
+
+        const parts = [
+          ...images.map((img) => ({
+            inlineData: {
+              mimeType: img.mimeType,
+              data: img.data,
+            },
+          })),
+          { text: visionPrompt },
+        ];
+
+        const visionResp = await ai.models.generateContent({
+          model: PRIMARY_MODEL,
+          contents: { parts },
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema,
+          },
+        });
+
+        type RawScanResponse = {
+          isMenuImage?: boolean;
+          rejectionReason?: string;
+          detectedRestaurantName?: string;
+          detectedAddress?: string;
+          detectedCuisine?: string;
+          restaurantNameConfidence?: string;
+          overview?: string;
+          dishes?: unknown[];
+        };
+
+        const parsed = parseJsonFromText<RawScanResponse>(visionResp.text);
+        if (!parsed) {
+          res.status(422).json({
+            error:
+              'We could not read dishes clearly from the photo(s). Try retaking in bright lighting with the menu text in focus.',
+          });
+          return;
+        }
+
+        if (parsed.isMenuImage === false) {
+          res.status(422).json({
+            error:
+              sanitizeSingleLine(parsed.rejectionReason, 220) ||
+              'This photo does not appear to be a readable restaurant menu. Please snap a clear photo of the food menu pages.',
+          });
+          return;
+        }
+
+        const normalizedDishes = normalizeTaggedDishes(parsed.dishes);
+        if (normalizedDishes.length === 0) {
+          res.status(422).json({
+            error:
+              'No readable menu dishes were detected. Try moving closer to the menu text or uploading a sharper photo.',
+          });
+          return;
+        }
+
+        const detectedRestaurantName = sanitizeSingleLine(
+          parsed.detectedRestaurantName,
+          140,
+        );
+        const detectedAddress = sanitizeSingleLine(parsed.detectedAddress, 220);
+        const detectedCuisine =
+          sanitizeSingleLine(parsed.detectedCuisine, 60) || 'Restaurant';
+        const rawConfidence = String(parsed.restaurantNameConfidence || '').toLowerCase();
+        const restaurantNameConfidence: 'high' | 'medium' | 'low' =
+          rawConfidence === 'high' || rawConfidence === 'medium'
+            ? rawConfidence
+            : detectedRestaurantName
+              ? 'medium'
+              : 'low';
+
+        const resolvedName =
+          selectedBranch?.name ||
+          hintRestaurantName ||
+          detectedRestaurantName ||
+          'Scanned Menu';
+        const resolvedAddress =
+          selectedBranch?.formattedAddress ||
+          hintCity ||
+          detectedAddress ||
+          'Physical menu photo scan';
+        const mapsUrl = selectedBranch?.placeId
+          ? sanitizeExternalUrl(
+              `https://www.google.com/maps/place/?q=place_id:${encodeURIComponent(selectedBranch.placeId)}`,
+            )
+          : undefined;
+
+        const taggedMenu: CachedRestaurantMenu = {
+          menuId: buildMenuCacheId(
+            resolvedName,
+            resolvedAddress,
+            selectedBranch?.placeId,
+          ),
+          restaurantName: resolvedName,
+          address: resolvedAddress,
+          cuisine: detectedCuisine,
+          overview:
+            sanitizeSingleLine(parsed.overview, 580) ||
+            `Extracted ${normalizedDishes.length} dishes from ${images.length} menu photo${images.length === 1 ? '' : 's'} for instant dietary screening.`,
+          placeId: selectedBranch?.placeId,
+          mapsUrl,
+          menuSource: 'camera',
+          dishes: normalizedDishes,
+          expiresAtMs: Math.floor(Date.now() + 29 * 24 * 60 * 60 * 1000),
+          updatedAtMs: Date.now(),
+        };
+
+        const evaluated = evaluateTaggedMenu(
+          taggedMenu,
+          validatedProfile,
+          [],
+          'camera',
+        );
+
+        const apiPayload: MenuScanApiResponse = {
+          result: evaluated,
+          detectedRestaurantName,
+          detectedAddress,
+          detectedCuisine,
+          restaurantNameConfidence,
+          extractedDishCount: normalizedDishes.length,
+        };
+
+        res.json(apiPayload);
+      } catch (error) {
+        console.error('Error in /api/search/menu-scan:', error);
+        const info = extractApiErrorInfo(error);
+        res.status(info.status).json({ error: info.message });
+      }
+    },
+  );
 
   if (process.env.NODE_ENV === 'production') {
     const distPath = path.resolve(__dirname, 'dist');
@@ -1189,9 +1596,12 @@ Return ONLY a single valid JSON object (inside a \`\`\`json code block) matching
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`DietGuard server running on http://0.0.0.0:${PORT}`);
   });
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 120_000;
 }
 
 startServer().catch((err) => {

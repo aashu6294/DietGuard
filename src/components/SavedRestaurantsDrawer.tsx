@@ -15,6 +15,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { toSafeHttpUrl } from '../lib/safeUrl';
 import type { SavedDish, SavedRestaurant } from '../types';
 
 interface SavedRestaurantsDrawerProps {
@@ -273,9 +274,9 @@ export function SavedRestaurantsDrawer({
                     ) : null}
 
                     <div className="pt-2 border-t border-[#E8ECE8] flex items-center justify-between gap-2">
-                      {saved.mapsUrl ? (
+                      {toSafeHttpUrl(saved.mapsUrl) ? (
                         <a
-                          href={saved.mapsUrl}
+                          href={toSafeHttpUrl(saved.mapsUrl)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="inline-flex items-center gap-1 text-xs font-medium text-[#4A554E] hover:text-[#14532D] hover:underline"

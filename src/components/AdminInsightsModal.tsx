@@ -1,21 +1,28 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Bookmark,
   ChevronDown,
   ChevronUp,
   Database,
   ExternalLink,
   Heart,
+  Lightbulb,
+  Mail,
   MapPin,
+  MessageSquare,
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Trash2,
   TrendingUp,
   User,
   Users,
   X,
 } from 'lucide-react';
+import { deleteAdminFeedback, fetchAdminFeedback } from '../lib/feedback';
+import { toSafeHttpUrl } from '../lib/safeUrl';
 import { fetchAdminSearchLogs } from '../lib/searchLogs';
 import {
   fetchAdminInsights,
@@ -24,9 +31,11 @@ import {
 } from '../lib/userProfiles';
 import {
   DIET_DEFINITIONS,
+  type AdminFeedbackSummary,
   type AdminInsightsSummary,
   type AdminSearchActivitySummary,
   type DietType,
+  type FeedbackCategory,
   type SearchMode,
 } from '../types';
 
@@ -40,6 +49,7 @@ const MODE_LABELS: Record<SearchMode, string> = {
   food: 'Find Dish',
   restaurant: 'Menu Details',
   city: 'Explore City',
+  scan: 'Scan Menu',
 };
 
 const DIET_ORDER: DietType[] = [
@@ -49,18 +59,45 @@ const DIET_ORDER: DietType[] = [
   'lacto-ovo-vegetarian',
 ];
 
+const FEEDBACK_CATEGORY_META: Record<
+  FeedbackCategory,
+  { label: string; badgeClass: string; icon: typeof AlertTriangle }
+> = {
+  'ingredient-issue': {
+    label: 'Wrong Ingredient / Menu Info',
+    badgeClass: 'bg-[#FFFBEB] border-[#FDE68A] text-[#92400E]',
+    icon: AlertTriangle,
+  },
+  'feature-idea': {
+    label: 'Feature Idea',
+    badgeClass: 'bg-[#F0FDF4] border-[#BBF7D0] text-[#15803D]',
+    icon: Lightbulb,
+  },
+  general: {
+    label: 'General Feedback',
+    badgeClass: 'bg-[#F3F5F3] border-[#DCE2DD] text-[#3C4A42]',
+    icon: MessageSquare,
+  },
+};
+
 export function AdminInsightsModal({
   isOpen,
   onClose,
   adminEmail,
 }: AdminInsightsModalProps) {
-  const [tab, setTab] = useState<'users' | 'top' | 'activity'>('users');
+  const [tab, setTab] = useState<'users' | 'top' | 'activity' | 'feedback'>('users');
   const [summary, setSummary] = useState<AdminInsightsSummary | null>(null);
   const [searchSummary, setSearchSummary] =
     useState<AdminSearchActivitySummary | null>(null);
+  const [feedbackSummary, setFeedbackSummary] =
+    useState<AdminFeedbackSummary | null>(null);
+  const [feedbackFilter, setFeedbackFilter] = useState<'all' | FeedbackCategory>('all');
+  const [deletingFeedbackId, setDeletingFeedbackId] = useState<string | null>(null);
+
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [searchErrorMsg, setSearchErrorMsg] = useState<string | null>(null);
+  const [feedbackErrorMsg, setFeedbackErrorMsg] = useState<string | null>(null);
   const [expandedUid, setExpandedUid] = useState<string | null>(null);
   const [loadingUid, setLoadingUid] = useState<string | null>(null);
 
@@ -68,10 +105,12 @@ export function AdminInsightsModal({
     setIsLoading(true);
     setErrorMsg(null);
     setSearchErrorMsg(null);
+    setFeedbackErrorMsg(null);
 
-    const [insightsRes, searchLogsRes] = await Promise.allSettled([
+    const [insightsRes, searchLogsRes, feedbackRes] = await Promise.allSettled([
       fetchAdminInsights(),
       fetchAdminSearchLogs(),
+      fetchAdminFeedback(),
     ]);
 
     if (insightsRes.status === 'fulfilled') {
@@ -91,6 +130,16 @@ export function AdminInsightsModal({
         searchLogsRes.reason instanceof Error
           ? searchLogsRes.reason.message
           : 'Unable to load search activity right now.',
+      );
+    }
+
+    if (feedbackRes.status === 'fulfilled') {
+      setFeedbackSummary(feedbackRes.value);
+    } else {
+      setFeedbackErrorMsg(
+        feedbackRes.reason instanceof Error
+          ? feedbackRes.reason.message
+          : 'Unable to load user feedback right now.',
       );
     }
 
@@ -146,12 +195,51 @@ export function AdminInsightsModal({
     }
   };
 
+  const handleDeleteFeedback = async (feedbackId: string) => {
+    setDeletingFeedbackId(feedbackId);
+    setFeedbackErrorMsg(null);
+    try {
+      await deleteAdminFeedback(feedbackId);
+      setFeedbackSummary((prev) => {
+        if (!prev) return prev;
+        const removed = prev.items.find((item) => item.id === feedbackId);
+        const remaining = prev.items.filter((item) => item.id !== feedbackId);
+        const nextCounts = { ...prev.categoryCounts };
+        if (removed) {
+          nextCounts[removed.category] = Math.max(
+            0,
+            nextCounts[removed.category] - 1,
+          );
+        }
+        return {
+          items: remaining,
+          totalCount: remaining.length,
+          categoryCounts: nextCounts,
+        };
+      });
+    } catch (err) {
+      setFeedbackErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Could not delete feedback note right now.',
+      );
+    } finally {
+      setDeletingFeedbackId(null);
+    }
+  };
+
   if (!isOpen) return null;
 
   const cacheHitRate =
     searchSummary && searchSummary.totalLogs > 0
       ? Math.round((searchSummary.cacheHits / searchSummary.totalLogs) * 100)
       : 0;
+
+  const filteredFeedbackItems = feedbackSummary
+    ? feedbackFilter === 'all'
+      ? feedbackSummary.items
+      : feedbackSummary.items.filter((item) => item.category === feedbackFilter)
+    : [];
 
   return (
     <div
@@ -208,33 +296,33 @@ export function AdminInsightsModal({
         </div>
 
         {/* Metrics Strip */}
-        <div className="px-6 py-4 bg-[#F9FAF8] border-b border-[#E4E7E4] grid grid-cols-2 sm:grid-cols-5 gap-3 tabular-nums">
+        <div className="px-6 py-4 bg-[#F9FAF8] border-b border-[#E4E7E4] grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 tabular-nums">
           <div className="bg-white border border-[#DCE2DD] rounded-xl p-3">
-            <p className="text-xs text-[#55635B]">Signed-Up Users</p>
+            <p className="text-[11px] text-[#55635B]">Signed-Up Users</p>
             <p className="text-xl font-bold text-[#141B17] mt-0.5">
               {summary ? summary.totalUsers : '—'}
             </p>
           </div>
           <div className="bg-white border border-[#DCE2DD] rounded-xl p-3">
-            <p className="text-xs text-[#55635B]">Saved Restaurants</p>
+            <p className="text-[11px] text-[#55635B]">Saved Spots</p>
             <p className="text-xl font-bold text-[#14532D] mt-0.5">
               {summary ? summary.totalCloudSaves : '—'}
             </p>
           </div>
           <div className="bg-white border border-[#DCE2DD] rounded-xl p-3">
-            <p className="text-xs text-[#55635B]">Saved Dishes</p>
+            <p className="text-[11px] text-[#55635B]">Saved Dishes</p>
             <p className="text-xl font-bold text-[#14532D] mt-0.5">
               {summary ? summary.totalCloudSavedDishes : '—'}
             </p>
           </div>
           <div className="bg-white border border-[#DCE2DD] rounded-xl p-3">
-            <p className="text-xs text-[#55635B]">Unique Spots</p>
+            <p className="text-[11px] text-[#55635B]">Unique Spots</p>
             <p className="text-xl font-bold text-[#141B17] mt-0.5">
               {summary ? summary.uniqueRestaurants : '—'}
             </p>
           </div>
-          <div className="bg-white border border-[#DCE2DD] rounded-xl p-3 col-span-2 sm:col-span-1">
-            <p className="text-xs text-[#55635B]">Recent Searches</p>
+          <div className="bg-white border border-[#DCE2DD] rounded-xl p-3">
+            <p className="text-[11px] text-[#55635B]">Recent Searches</p>
             <p className="text-xl font-bold text-[#141B17] mt-0.5">
               {searchSummary ? searchSummary.totalLogs : '—'}
             </p>
@@ -244,10 +332,28 @@ export function AdminInsightsModal({
               </p>
             ) : null}
           </div>
+          <button
+            type="button"
+            onClick={() => setTab('feedback')}
+            className="text-left bg-white border border-[#DCE2DD] hover:border-[#14532D] rounded-xl p-3 transition-colors cursor-pointer"
+          >
+            <p className="text-[11px] text-[#55635B]">Feedback Notes</p>
+            <p className="text-xl font-bold text-[#141B17] mt-0.5">
+              {feedbackSummary ? feedbackSummary.totalCount : '—'}
+            </p>
+            {feedbackSummary && feedbackSummary.categoryCounts['ingredient-issue'] > 0 ? (
+              <p className="text-[10px] font-medium text-[#B45309] mt-0.5 truncate">
+                {feedbackSummary.categoryCounts['ingredient-issue']} menu{' '}
+                {feedbackSummary.categoryCounts['ingredient-issue'] === 1
+                  ? 'flag'
+                  : 'flags'}
+              </p>
+            ) : null}
+          </button>
         </div>
 
         {/* Tabs */}
-        <div className="px-6 pt-3 border-b border-[#E4E7E4] flex items-center gap-6 text-sm font-medium overflow-x-auto">
+        <div className="px-6 pt-3 border-b border-[#E4E7E4] flex items-center gap-5 text-sm font-medium overflow-x-auto">
           <button
             type="button"
             onClick={() => setTab('users')}
@@ -270,7 +376,7 @@ export function AdminInsightsModal({
             }`}
           >
             <TrendingUp className="w-4 h-4" aria-hidden="true" />
-            <span>Most-Saved Restaurants ({summary?.uniqueRestaurants ?? 0})</span>
+            <span>Most-Saved ({summary?.uniqueRestaurants ?? 0})</span>
           </button>
           <button
             type="button"
@@ -283,6 +389,18 @@ export function AdminInsightsModal({
           >
             <Activity className="w-4 h-4" aria-hidden="true" />
             <span>Search Activity ({searchSummary?.totalLogs ?? 0})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('feedback')}
+            className={`inline-flex items-center gap-1.5 pb-2.5 border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+              tab === 'feedback'
+                ? 'border-[#14532D] text-[#141B17] font-semibold'
+                : 'border-transparent text-[#55635B] hover:text-[#141B17]'
+            }`}
+          >
+            <MessageSquare className="w-4 h-4" aria-hidden="true" />
+            <span>Feedback ({feedbackSummary?.totalCount ?? 0})</span>
           </button>
         </div>
 
@@ -307,9 +425,21 @@ export function AdminInsightsModal({
             </div>
           ) : null}
 
+          {feedbackErrorMsg ? (
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B] break-words"
+            >
+              <span className="font-semibold">Feedback error:</span>{' '}
+              {feedbackErrorMsg}
+            </div>
+          ) : null}
+
           {isLoading &&
-          ((tab !== 'activity' && !summary) ||
-            (tab === 'activity' && !searchSummary)) ? (
+          ((tab === 'users' && !summary) ||
+            (tab === 'top' && !summary) ||
+            (tab === 'activity' && !searchSummary) ||
+            (tab === 'feedback' && !feedbackSummary)) ? (
             <div className="space-y-3 animate-pulse">
               {[1, 2, 3].map((i) => (
                 <div
@@ -408,9 +538,9 @@ export function AdminInsightsModal({
                                           <span>
                                             {new Date(rest.savedAtMs).toLocaleDateString()}
                                           </span>
-                                          {rest.mapsUrl ? (
+                                          {toSafeHttpUrl(rest.mapsUrl) ? (
                                             <a
-                                              href={rest.mapsUrl}
+                                              href={toSafeHttpUrl(rest.mapsUrl)}
                                               target="_blank"
                                               rel="noopener noreferrer"
                                               className="text-[#14532D] hover:underline inline-flex items-center gap-0.5"
@@ -504,9 +634,9 @@ export function AdminInsightsModal({
                     </div>
 
                     <div className="flex items-center gap-3 shrink-0">
-                      {item.mapsUrl ? (
+                      {toSafeHttpUrl(item.mapsUrl) ? (
                         <a
-                          href={item.mapsUrl}
+                          href={toSafeHttpUrl(item.mapsUrl)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-xs font-medium text-[#14532D] hover:underline inline-flex items-center gap-1"
@@ -612,10 +742,11 @@ export function AdminInsightsModal({
                         ))}
                       </div>
                     )}
-                    <div className="pt-1 border-t border-[#E4E7E4] flex items-center justify-between text-[11px] text-[#55635B]">
+                    <div className="pt-1 border-t border-[#E4E7E4] flex flex-wrap items-center justify-between gap-1 text-[11px] text-[#55635B]">
                       <span>Dish: {searchSummary.modeCounts.food}</span>
                       <span>Menu: {searchSummary.modeCounts.restaurant}</span>
                       <span>City: {searchSummary.modeCounts.city}</span>
+                      <span>Scan: {searchSummary.modeCounts.scan}</span>
                     </div>
                   </div>
                 </div>
@@ -667,7 +798,9 @@ export function AdminInsightsModal({
                               <span>Guest visitor</span>
                             ) : (
                               <span className="truncate">
-                                {log.userName ? `${log.userName} (${log.userEmail || 'Signed in'})` : log.userEmail || 'Signed-in user'}
+                                {log.userName
+                                  ? `${log.userName} (${log.userEmail || 'Signed in'})`
+                                  : log.userEmail || 'Signed-in user'}
                               </span>
                             )}
                           </div>
@@ -701,11 +834,164 @@ export function AdminInsightsModal({
               </div>
             )
           ) : null}
+
+          {!isLoading && feedbackSummary && tab === 'feedback' ? (
+            feedbackSummary.totalCount === 0 ? (
+              <div className="text-center py-10 px-4 bg-[#FAFBF9] border border-[#DCE2DD] rounded-xl">
+                <p className="text-sm font-semibold text-[#141B17]">
+                  No user feedback yet
+                </p>
+                <p className="text-xs text-[#55635B] mt-1 max-w-md mx-auto">
+                  Notes submitted via the top Feedback button or the bottom-of-results strip will appear here automatically with any attached search context.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {/* Category Filter Bar */}
+                <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+                  <button
+                    type="button"
+                    onClick={() => setFeedbackFilter('all')}
+                    className={`px-3 py-1.5 rounded-lg border font-semibold cursor-pointer transition-colors ${
+                      feedbackFilter === 'all'
+                        ? 'bg-[#14532D] border-[#14532D] text-white'
+                        : 'bg-white border-[#D4DCD5] text-[#3C4A42] hover:border-[#14532D]'
+                    }`}
+                  >
+                    All ({feedbackSummary.totalCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFeedbackFilter('ingredient-issue')}
+                    className={`px-3 py-1.5 rounded-lg border font-semibold cursor-pointer transition-colors ${
+                      feedbackFilter === 'ingredient-issue'
+                        ? 'bg-[#B45309] border-[#B45309] text-white'
+                        : 'bg-[#FFFBEB] border-[#FDE68A] text-[#92400E] hover:border-[#B45309]'
+                    }`}
+                  >
+                    Menu / Ingredient ({feedbackSummary.categoryCounts['ingredient-issue']})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFeedbackFilter('feature-idea')}
+                    className={`px-3 py-1.5 rounded-lg border font-semibold cursor-pointer transition-colors ${
+                      feedbackFilter === 'feature-idea'
+                        ? 'bg-[#15803D] border-[#15803D] text-white'
+                        : 'bg-[#F0FDF4] border-[#BBF7D0] text-[#15803D] hover:border-[#15803D]'
+                    }`}
+                  >
+                    Feature Ideas ({feedbackSummary.categoryCounts['feature-idea']})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFeedbackFilter('general')}
+                    className={`px-3 py-1.5 rounded-lg border font-semibold cursor-pointer transition-colors ${
+                      feedbackFilter === 'general'
+                        ? 'bg-[#3C4A42] border-[#3C4A42] text-white'
+                        : 'bg-[#FAFBF9] border-[#D4DCD5] text-[#3C4A42] hover:border-[#3C4A42]'
+                    }`}
+                  >
+                    General ({feedbackSummary.categoryCounts.general})
+                  </button>
+                </div>
+
+                {filteredFeedbackItems.length === 0 ? (
+                  <p className="text-sm text-[#55635B] text-center py-8">
+                    No feedback notes in this category yet.
+                  </p>
+                ) : (
+                  <ul className="space-y-3">
+                    {filteredFeedbackItems.map((item) => {
+                      const meta = FEEDBACK_CATEGORY_META[item.category];
+                      const CatIcon = meta.icon;
+                      const replyEmail = item.contactEmail || item.userEmail;
+                      return (
+                        <li
+                          key={item.id}
+                          className="bg-white border border-[#DCE2DD] rounded-xl p-4 space-y-2.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${meta.badgeClass}`}
+                              >
+                                <CatIcon className="w-3 h-3" aria-hidden="true" />
+                                {meta.label}
+                              </span>
+                              <span className="text-[11px] text-[#78857D]">
+                                {item.entryPoint === 'results'
+                                  ? 'From search results'
+                                  : 'From header / footer'}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-2.5">
+                              <span className="text-[11px] text-[#78857D] tabular-nums">
+                                {new Date(item.createdAtMs).toLocaleString([], {
+                                  month: 'short',
+                                  day: 'numeric',
+                                  hour: 'numeric',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteFeedback(item.id)}
+                                disabled={deletingFeedbackId === item.id}
+                                title="Delete feedback note"
+                                aria-label="Delete feedback note"
+                                className="p-1.5 text-[#78857D] hover:text-[#B91C1C] hover:bg-[#FEF2F2] rounded-md transition-colors cursor-pointer disabled:opacity-40"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <p className="text-sm text-[#141B17] leading-relaxed whitespace-pre-wrap break-words">
+                            {item.message}
+                          </p>
+
+                          {item.contextSummary ? (
+                            <div className="px-3 py-2 rounded-lg bg-[#F3F8F4] border border-[#CFE2D3] text-xs text-[#3C4A42]">
+                              <span className="font-semibold text-[#14532D]">
+                                Context:{' '}
+                              </span>
+                              {item.contextSummary}
+                            </div>
+                          ) : null}
+
+                          <div className="pt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[#55635B]">
+                            <span className="inline-flex items-center gap-1">
+                              <User className="w-3 h-3 shrink-0" aria-hidden="true" />
+                              {item.isGuest
+                                ? 'Guest visitor'
+                                : item.userName
+                                  ? `${item.userName} (${item.userEmail || 'Signed in'})`
+                                  : item.userEmail || 'Signed-in user'}
+                            </span>
+                            {replyEmail ? (
+                              <a
+                                href={`mailto:${encodeURIComponent(replyEmail)}`}
+                                className="inline-flex items-center gap-1 text-[#14532D] font-medium hover:underline"
+                              >
+                                <Mail className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                Reply: {replyEmail}
+                              </a>
+                            ) : null}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            )
+          ) : null}
         </div>
 
         {/* Footer Note */}
         <div className="px-6 py-3 bg-[#F9FAF8] border-t border-[#E4E7E4] text-[11px] text-[#55635B]">
-          Saved lists include Google-signed-in users only (guests store saves privately in their browser). Search Activity tracks recent searches from both guests and signed-in users.
+          Saved lists include Google-signed-in users only. Search Activity and Feedback include notes from both guests and signed-in users.
         </div>
       </div>
     </div>

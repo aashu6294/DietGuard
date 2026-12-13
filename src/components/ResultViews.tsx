@@ -1,16 +1,23 @@
+import { useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   Ban,
   Bookmark,
+  Camera,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Database,
   ExternalLink,
   Heart,
   MapPin,
+  MessageSquarePlus,
   RefreshCw,
   SlidersHorizontal,
+  Star,
 } from 'lucide-react';
+import { toSafeHttpUrl } from '../lib/safeUrl';
 import { buildSavedDishId } from '../lib/savedDishes';
 import { buildSavedRestaurantId } from '../lib/savedRestaurants';
 import type {
@@ -38,9 +45,125 @@ interface ResultViewsProps {
   onInspectRestaurant: (restaurantName: string, city: string) => void;
   onOpenSavedDishes: () => void;
   onRefreshLiveMenu?: () => void;
+  onRefreshSearch?: () => void;
+  onScanMorePages?: () => void;
   cacheSaveState?: 'idle' | 'saved';
   savedRestaurantIds: Set<string>;
   onToggleSaveRestaurant: (item: SaveRestaurantCandidate) => void;
+  onOpenFeedback: () => void;
+}
+
+function SearchCacheStatusStrip({
+  cacheSource,
+  cachedAtMs,
+  cacheSaveState,
+  onRefreshSearch,
+}: {
+  cacheSource?: 'firestore' | 'live';
+  cachedAtMs?: number;
+  cacheSaveState: 'idle' | 'saved';
+  onRefreshSearch?: () => void;
+}) {
+  if (cacheSource !== 'firestore' && cacheSaveState !== 'saved') {
+    return null;
+  }
+
+  return (
+    <div className="px-4 py-2.5 rounded-xl bg-white border border-[#DCE2DD] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[#4A554E]">
+        <Database className="w-3.5 h-3.5 text-[#14532D] shrink-0" aria-hidden="true" />
+        {cacheSource === 'firestore' ? (
+          <span>
+            <strong className="font-semibold text-[#14532D]">
+              Loaded instantly from shared cache
+            </strong>
+            {cachedAtMs
+              ? ` (updated ${new Date(cachedAtMs).toLocaleDateString()})`
+              : ''}
+          </span>
+        ) : (
+          <span>
+            <strong className="font-semibold text-[#141B17]">Fresh results</strong>
+            {' · Saved to shared cache for 14 days for instant future lookups'}
+          </span>
+        )}
+      </div>
+
+      {onRefreshSearch && cacheSource === 'firestore' ? (
+        <button
+          type="button"
+          onClick={onRefreshSearch}
+          className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-[#14532D] bg-[#F3F8F4] border border-[#B8D4BE] hover:bg-[#E7F2EA] rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+        >
+          <RefreshCw className="w-3 h-3" aria-hidden="true" />
+          <span>Refresh Live</span>
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function ResultsFeedbackStrip({
+  onOpenFeedback,
+}: {
+  onOpenFeedback: () => void;
+}) {
+  return (
+    <div className="px-4 py-3.5 rounded-xl bg-[#FAFBF9] border border-[#DCE2DD] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="flex items-start sm:items-center gap-2.5 text-xs sm:text-sm text-[#3C4A42]">
+        <MessageSquarePlus
+          className="w-4 h-4 text-[#14532D] shrink-0 mt-0.5 sm:mt-0"
+          aria-hidden="true"
+        />
+        <span>
+          Spotted an ingredient error, missing tweak, or have a suggestion?{' '}
+          <span className="text-[#55635B]">
+            Your current search details attach automatically.
+          </span>
+        </span>
+      </div>
+      <button
+        type="button"
+        onClick={onOpenFeedback}
+        className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-[#14532D] bg-white border border-[#B8D4BE] hover:bg-[#F3F8F4] rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+      >
+        <MessageSquarePlus className="w-3.5 h-3.5" aria-hidden="true" />
+        <span>Send Feedback</span>
+      </button>
+    </div>
+  );
+}
+
+function GoogleReviewsInline({
+  rating,
+  reviewCount,
+}: {
+  rating?: number;
+  reviewCount?: number;
+}) {
+  if (typeof rating !== 'number' || !Number.isFinite(rating) || rating < 1 || rating > 5) {
+    return null;
+  }
+
+  const hasCount =
+    typeof reviewCount === 'number' && Number.isFinite(reviewCount) && reviewCount >= 1;
+
+  return (
+    <div className="inline-flex items-center gap-1.5 text-xs text-[#4A554E]">
+      <Star
+        className="w-3.5 h-3.5 fill-[#D97706] text-[#D97706] shrink-0"
+        aria-hidden="true"
+      />
+      <span className="font-semibold text-[#141B17] tabular-nums">
+        {rating.toFixed(1)}
+      </span>
+      <span className="text-[#55635B] tabular-nums">
+        {hasCount
+          ? `(${Math.round(reviewCount).toLocaleString()} ${Math.round(reviewCount) === 1 ? 'Google review' : 'Google reviews'})`
+          : '(Google rating)'}
+      </span>
+    </div>
+  );
 }
 
 function KitchenSafetyReminderStrip() {
@@ -62,70 +185,93 @@ function KitchenSafetyReminderStrip() {
 }
 
 function GroundingSourcesBar({ links }: { links: GroundingLink[] }) {
-  if (!links.length) return null;
+  const [isOpen, setIsOpen] = useState(false);
 
-  const mapsLinks = links.filter((l) => l.source === 'maps');
-  const webLinks = links.filter((l) => l.source === 'web');
+  const safeLinks = links
+    .map((l) => {
+      const safeUri = toSafeHttpUrl(l.uri);
+      return safeUri ? { ...l, uri: safeUri } : null;
+    })
+    .filter((l): l is GroundingLink => l !== null);
+
+  if (!safeLinks.length) return null;
+
+  const mapsLinks = safeLinks.filter((l) => l.source === 'maps');
+  const webLinks = safeLinks.filter((l) => l.source === 'web');
 
   return (
     <aside
-      aria-label="Grounded Google Maps and Google Search sources"
-      className="bg-white border border-[#DCE2DD] rounded-xl p-5"
+      aria-label="Menu and location sources"
+      className="pt-1"
     >
-      <h3 className="text-sm font-semibold text-[#141B17] mb-3">
-        Verified Grounding Sources
-      </h3>
+      <button
+        type="button"
+        onClick={() => setIsOpen((prev) => !prev)}
+        aria-expanded={isOpen}
+        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#78857D] hover:text-[#3C4A42] transition-colors cursor-pointer"
+      >
+        <span>
+          Sources ({safeLinks.length}) · Google Maps &amp; web menus
+        </span>
+        {isOpen ? (
+          <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+        ) : (
+          <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+        )}
+      </button>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-        {mapsLinks.length > 0 ? (
-          <div>
-            <p className="font-semibold text-[#3C4A42] mb-2">
-              Google Maps Places ({mapsLinks.length})
-            </p>
-            <ul className="space-y-2">
-              {mapsLinks.map((link) => (
-                <li key={link.uri} className="space-y-0.5">
-                  <a
-                    href={link.uri}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-medium text-[#14532D] hover:underline"
-                  >
-                    <span>{link.title}</span>
-                    <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
-                  </a>
-                  {link.snippet ? (
-                    <p className="text-[#55635B] line-clamp-2">{link.snippet}</p>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
+      {isOpen ? (
+        <div className="mt-2.5 bg-[#FAFBF9] border border-[#E4E7E4] rounded-xl p-4 grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          {mapsLinks.length > 0 ? (
+            <div>
+              <p className="font-semibold text-[#3C4A42] mb-2">
+                Google Maps ({mapsLinks.length})
+              </p>
+              <ul className="space-y-1.5">
+                {mapsLinks.map((link) => (
+                  <li key={link.uri} className="space-y-0.5">
+                    <a
+                      href={link.uri}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-medium text-[#14532D] hover:underline"
+                    >
+                      <span>{link.title}</span>
+                      <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    </a>
+                    {link.snippet ? (
+                      <p className="text-[#55635B] line-clamp-2">{link.snippet}</p>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
 
-        {webLinks.length > 0 ? (
-          <div>
-            <p className="font-semibold text-[#3C4A42] mb-2">
-              Google Search Menu &amp; Web Sources ({webLinks.length})
-            </p>
-            <ul className="space-y-1.5">
-              {webLinks.slice(0, 8).map((link) => (
-                <li key={link.uri}>
-                  <a
-                    href={link.uri}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-[#3C4A42] hover:text-[#14532D] hover:underline break-all"
-                  >
-                    <span className="line-clamp-1">{link.title}</span>
-                    <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
-                  </a>
-                </li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
-      </div>
+          {webLinks.length > 0 ? (
+            <div>
+              <p className="font-semibold text-[#3C4A42] mb-2">
+                Web Menu Sources ({webLinks.length})
+              </p>
+              <ul className="space-y-1.5">
+                {webLinks.slice(0, 8).map((link) => (
+                  <li key={link.uri}>
+                    <a
+                      href={link.uri}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[#3C4A42] hover:text-[#14532D] hover:underline break-all"
+                    >
+                      <span className="line-clamp-1">{link.title}</span>
+                      <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </aside>
   );
 }
@@ -138,9 +284,12 @@ export function ResultViews({
   onInspectRestaurant,
   onOpenSavedDishes,
   onRefreshLiveMenu,
+  onRefreshSearch,
+  onScanMorePages,
   cacheSaveState = 'idle',
   savedRestaurantIds,
   onToggleSaveRestaurant,
+  onOpenFeedback,
 }: ResultViewsProps) {
   if (result.mode === 'food') {
     return (
@@ -165,6 +314,13 @@ export function ResultViews({
             </button>
           ) : null}
         </div>
+
+        <SearchCacheStatusStrip
+          cacheSource={result.cacheSource}
+          cachedAtMs={result.cachedAtMs}
+          cacheSaveState={cacheSaveState}
+          onRefreshSearch={onRefreshSearch}
+        />
 
         {result.restaurants.length === 0 ? (
           <div className="bg-white border border-[#DCE2DD] rounded-xl p-8 text-center">
@@ -199,6 +355,17 @@ export function ResultViews({
                         <p className="text-xs text-[#55635B] mt-0.5">
                           {item.cuisine} · {item.areaOrDistance}
                         </p>
+                        {typeof item.googleRating === 'number' &&
+                        Number.isFinite(item.googleRating) &&
+                        item.googleRating >= 1 &&
+                        item.googleRating <= 5 ? (
+                          <div className="mt-1">
+                            <GoogleReviewsInline
+                              rating={item.googleRating}
+                              reviewCount={item.googleReviewCount}
+                            />
+                          </div>
+                        ) : null}
                       </div>
 
                       <div
@@ -220,9 +387,9 @@ export function ResultViews({
                     <div className="flex items-start gap-1.5 text-xs text-[#4A554E]">
                       <MapPin className="w-3.5 h-3.5 text-[#78857D] shrink-0 mt-0.5" aria-hidden="true" />
                       <span>{item.address}</span>
-                      {item.mapsUrl ? (
+                      {toSafeHttpUrl(item.mapsUrl) ? (
                         <a
-                          href={item.mapsUrl}
+                          href={toSafeHttpUrl(item.mapsUrl)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="ml-1 text-[#14532D] font-medium hover:underline whitespace-nowrap shrink-0"
@@ -303,6 +470,8 @@ export function ResultViews({
           </div>
         )}
 
+        <ResultsFeedbackStrip onOpenFeedback={onOpenFeedback} />
+
         <GroundingSourcesBar links={result.groundingLinks} />
       </div>
     );
@@ -321,11 +490,11 @@ export function ResultViews({
                 <span>{result.restaurant.cuisine}</span>
                 <span aria-hidden="true">·</span>
                 <span>{result.restaurant.address}</span>
-                {result.restaurant.mapsUrl ? (
+                {toSafeHttpUrl(result.restaurant.mapsUrl) ? (
                   <>
                     <span aria-hidden="true">·</span>
                     <a
-                      href={result.restaurant.mapsUrl}
+                      href={toSafeHttpUrl(result.restaurant.mapsUrl)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-[#14532D] font-semibold hover:underline"
@@ -364,14 +533,31 @@ export function ResultViews({
 
           <div className="mt-4 pt-3.5 border-t border-[#EDF0ED] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[#4A554E]">
-              <Database className="w-3.5 h-3.5 text-[#14532D] shrink-0" aria-hidden="true" />
+              {result.cacheSource === 'camera' || result.menuSource === 'camera' ? (
+                <Camera className="w-3.5 h-3.5 text-[#14532D] shrink-0" aria-hidden="true" />
+              ) : (
+                <Database className="w-3.5 h-3.5 text-[#14532D] shrink-0" aria-hidden="true" />
+              )}
               {result.cacheSource === 'firestore' ? (
                 <span>
-                  <strong className="font-semibold text-[#14532D]">Loaded from shared menu cache</strong>
+                  <strong className="font-semibold text-[#14532D]">
+                    {result.menuSource === 'camera'
+                      ? 'Loaded from shared scanned menu'
+                      : 'Loaded from shared menu cache'}
+                  </strong>
                   {result.cachedAtMs
                     ? ` (updated ${new Date(result.cachedAtMs).toLocaleDateString()})`
                     : ''}
                   {' · Switch diets or allergens above for instant re-filtering'}
+                </span>
+              ) : result.cacheSource === 'camera' ? (
+                <span>
+                  <strong className="font-semibold text-[#14532D]">
+                    Scanned from physical menu
+                  </strong>
+                  {cacheSaveState === 'saved'
+                    ? ' · Saved in shared database for instant reuse'
+                    : ' · Switch diets or allergens above for instant re-filtering'}
                 </span>
               ) : (
                 <span>
@@ -421,7 +607,22 @@ export function ResultViews({
                 );
               })()}
 
-              {onRefreshLiveMenu ? (
+              {onScanMorePages ? (
+                <button
+                  type="button"
+                  onClick={onScanMorePages}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#14532D] bg-[#F3F8F4] border border-[#B8D4BE] hover:bg-[#E7F2EA] rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                >
+                  <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>
+                    {result.cacheSource === 'camera' || result.menuSource === 'camera'
+                      ? 'Scan More Pages'
+                      : 'Scan Menu'}
+                  </span>
+                </button>
+              ) : null}
+
+              {onRefreshLiveMenu && result.cacheSource !== 'camera' ? (
                 <button
                   type="button"
                   onClick={onRefreshLiveMenu}
@@ -624,6 +825,8 @@ export function ResultViews({
           </section>
         </div>
 
+        <ResultsFeedbackStrip onOpenFeedback={onOpenFeedback} />
+
         <GroundingSourcesBar links={result.groundingLinks} />
       </div>
     );
@@ -663,6 +866,13 @@ export function ResultViews({
         </div>
       </div>
 
+      <SearchCacheStatusStrip
+        cacheSource={result.cacheSource}
+        cachedAtMs={result.cachedAtMs}
+        cacheSaveState={cacheSaveState}
+        onRefreshSearch={onRefreshSearch}
+      />
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {result.restaurants.map((rest, idx) => {
           const readyCount =
@@ -701,16 +911,30 @@ export function ResultViews({
                       {rest.restaurantName}
                     </h3>
                   </div>
-                  <p className="text-xs text-[#55635B] mt-0.5">{rest.cuisine}</p>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#55635B]">
+                    <span>{rest.cuisine}</span>
+                    {typeof rest.googleRating === 'number' &&
+                    Number.isFinite(rest.googleRating) &&
+                    rest.googleRating >= 1 &&
+                    rest.googleRating <= 5 ? (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <GoogleReviewsInline
+                          rating={rest.googleRating}
+                          reviewCount={rest.googleReviewCount}
+                        />
+                      </>
+                    ) : null}
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#4A554E]">
                   <span>{rest.address}</span>
-                  {rest.mapsUrl ? (
+                  {toSafeHttpUrl(rest.mapsUrl) ? (
                     <>
                       <span aria-hidden="true">·</span>
                       <a
-                        href={rest.mapsUrl}
+                        href={toSafeHttpUrl(rest.mapsUrl)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-[#14532D] font-medium hover:underline whitespace-nowrap"
@@ -794,6 +1018,8 @@ export function ResultViews({
           );
         })}
       </div>
+
+      <ResultsFeedbackStrip onOpenFeedback={onOpenFeedback} />
 
       <GroundingSourcesBar links={result.groundingLinks} />
     </div>
