@@ -7,7 +7,13 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import type { CachedRestaurantMenu } from '../types';
-import { db, ensureAnonymousSession, handleFirestoreError, OperationType } from './firebase';
+import {
+  db,
+  ensureAnonymousSession,
+  handleFirestoreError,
+  isAdminUser,
+  OperationType,
+} from './firebase';
 import { mergeTaggedDishes, normalizeTaggedDishes } from './dietEvaluator';
 
 // 29 days in ms — stays safely beneath the 30-day (2592000000 ms) server-side rule ceiling (Google Maps ToS max)
@@ -154,8 +160,9 @@ export async function saveCachedRestaurantMenu(
         const existingData = existingSnap.data();
         const isOwner = existingData.createdBy === user.uid;
         const isExpired = Number(existingData.expiresAtMs || 0) <= Date.now();
+        const isAdmin = isAdminUser(user);
 
-        if (isOwner || isExpired) {
+        if (isAdmin || isOwner || isExpired) {
           await updateDoc(ref, {
             ...baseFields,
             updatedBy: user.uid,
@@ -242,6 +249,7 @@ export async function saveOrMergeScannedMenu(
         const existingDishes = normalizeTaggedDishes(existingData.dishes);
         const isOwner = existingData.createdBy === user.uid;
         const isExpired = Number(existingData.expiresAtMs || 0) <= Date.now();
+        const isAdmin = isAdminUser(user);
         const { dishes: combinedDishes, addedCount } = mergeTaggedDishes(
           existingDishes,
           normalizedIncoming,
@@ -267,7 +275,7 @@ export async function saveOrMergeScannedMenu(
             expiresAtMs,
             updatedAtMs: Date.now(),
           };
-        } else if (isOwner || isExpired) {
+        } else if (isAdmin || isOwner || isExpired) {
           const baseFields = buildSanitizedWriteFields({
             ...cameraMenu,
             menuId,

@@ -19,6 +19,7 @@ import {
   db,
   ensureAnonymousSession,
   handleFirestoreError,
+  isAdminUser,
   OperationType,
 } from './firebase';
 
@@ -40,6 +41,82 @@ function toMillis(val: unknown): number | undefined {
 
 function normalizeText(value: string): string {
   return value.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+const KEEP_PLURAL_FOOD_WORDS = new Set([
+  'fries',
+  'nachos',
+  'tapas',
+  'hummus',
+  'couscous',
+  'tiramisu',
+  'asparagus',
+  'chilaquiles',
+  'gnocchi',
+  'falafel',
+  'ramen',
+  'pho',
+]);
+
+function singularizeFoodWord(word: string): string {
+  if (word.length < 4 || KEEP_PLURAL_FOOD_WORDS.has(word)) return word;
+  if (word.length >= 5 && word.endsWith('ies')) {
+    return `${word.slice(0, -3)}y`;
+  }
+  if (
+    word.length >= 5 &&
+    (word.endsWith('ches') ||
+      word.endsWith('shes') ||
+      word.endsWith('xes') ||
+      word.endsWith('zes'))
+  ) {
+    return word.slice(0, -2);
+  }
+  if (
+    word.endsWith('s') &&
+    !word.endsWith('ss') &&
+    !word.endsWith('us') &&
+    !word.endsWith('is') &&
+    !word.endsWith('as')
+  ) {
+    return word.slice(0, -1);
+  }
+  return word;
+}
+
+export function normalizeFoodQuery(value: string): string {
+  const cleaned = normalizeText(value)
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .replace(/\b(near me|nearby|restaurants?|dishes?|food options?|options?)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return '';
+  const words = cleaned.split(' ');
+  const lastIdx = words.length - 1;
+  words[lastIdx] = singularizeFoodWord(words[lastIdx]);
+  return words.join(' ');
+}
+
+export function normalizeCityQuery(value: string): string {
+  return normalizeText(value)
+    .replace(
+      /(?:,\s*|\s+)(?:usa|u\.s\.a\.|us|u\.s\.|united states|canada|uk|u\.k\.|united kingdom|india)$/i,
+      '',
+    )
+    .replace(/[.,]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeCuisineQuery(value: string): string {
+  return normalizeText(value)
+    .replace(/&/g, ' and ')
+    .replace(/\b(restaurants?|cuisine|food)\b/g, ' ')
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function slugSegment(value: string, maxLen: number): string {
@@ -76,8 +153,8 @@ export function buildFoodSearchCacheId(
   city: string,
   profile: ActiveDietaryProfile,
 ): string {
-  const normFood = normalizeText(foodItem);
-  const normCity = normalizeText(city);
+  const normFood = normalizeFoodQuery(foodItem) || normalizeText(foodItem);
+  const normCity = normalizeCityQuery(city) || normalizeText(city);
   const canonical = `food|${normFood}|${normCity}|${canonicalProfileFingerprint(profile)}`;
   return `food_${slugSegment(normFood, 24)}_${slugSegment(normCity, 24)}_${slugSegment(profile.diet, 8)}_${shortHash(canonical)}`.slice(
     0,
@@ -90,8 +167,8 @@ export function buildCitySearchCacheId(
   cuisine: string | undefined,
   profile: ActiveDietaryProfile,
 ): string {
-  const normCity = normalizeText(city);
-  const normCuisine = normalizeText(cuisine || '');
+  const normCity = normalizeCityQuery(city) || normalizeText(city);
+  const normCuisine = normalizeCuisineQuery(cuisine || '') || normalizeText(cuisine || '');
   const canonical = `city|${normCity}|${normCuisine || 'all'}|${canonicalProfileFingerprint(profile)}`;
   return `city_${slugSegment(normCity, 28)}_${slugSegment(normCuisine || 'all', 20)}_${slugSegment(profile.diet, 8)}_${shortHash(canonical)}`.slice(
     0,
@@ -330,7 +407,8 @@ async function writeSearchCacheDocument(
     const existingData = existingSnap.data();
     const isOwner = existingData.createdBy === user.uid;
     const isExpired = Number(existingData.expiresAtMs || 0) <= Date.now();
-    if (isOwner || isExpired) {
+    const isAdmin = isAdminUser(user);
+    if (isAdmin || isOwner || isExpired) {
       await updateDoc(ref, {
         ...baseFields,
         updatedBy: user.uid,

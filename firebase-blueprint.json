@@ -357,6 +357,10 @@
           "enum": ["live", "firestore"],
           "description": "Whether the result came from the 29-day Firestore cache or a live AI call."
         },
+        "resultCount": {
+          "type": "integer",
+          "description": "Optional count of returned dishes (restaurant/scan modes) or matched restaurants (food/city modes), bounded 0 to 100."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

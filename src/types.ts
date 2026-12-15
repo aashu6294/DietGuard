@@ -268,6 +268,7 @@ export interface SearchLogEntry {
   allergenCount: number;
   allergenSummary: string;
   source: 'live' | 'firestore';
+  resultCount?: number;
   createdAtMs: number;
 }
 
@@ -278,6 +279,11 @@ export interface AdminSearchActivitySummary {
   liveCalls: number;
   guestSearches: number;
   signedInSearches: number;
+  menuAuditCount: number;
+  menuCapHits: number;
+  avgMenuDishes: number | null;
+  hasMore: boolean;
+  nextCursorId?: string;
   modeCounts: Record<SearchMode, number>;
   dietCounts: Record<DietType, number>;
   topCities: { city: string; count: number }[];

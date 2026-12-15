@@ -13,6 +13,7 @@ import {
   MapPin,
   MessageSquare,
   RefreshCw,
+  Search,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -23,7 +24,11 @@ import {
 } from 'lucide-react';
 import { deleteAdminFeedback, fetchAdminFeedback } from '../lib/feedback';
 import { toSafeHttpUrl } from '../lib/safeUrl';
-import { fetchAdminSearchLogs } from '../lib/searchLogs';
+import {
+  fetchAdminSearchLogs,
+  RESTAURANT_MENU_DISH_CAP,
+  summarizeSearchLogs,
+} from '../lib/searchLogs';
 import {
   fetchAdminInsights,
   fetchAdminUserSavedDishes,
@@ -92,6 +97,10 @@ export function AdminInsightsModal({
   const [feedbackSummary, setFeedbackSummary] =
     useState<AdminFeedbackSummary | null>(null);
   const [feedbackFilter, setFeedbackFilter] = useState<'all' | FeedbackCategory>('all');
+  const [audienceFilter, setAudienceFilter] = useState<'all' | 'signed-in' | 'anonymous'>('all');
+  const [modeFilter, setModeFilter] = useState<'all' | SearchMode>('all');
+  const [activitySearch, setActivitySearch] = useState('');
+  const [isLoadingMoreLogs, setIsLoadingMoreLogs] = useState(false);
   const [deletingFeedbackId, setDeletingFeedbackId] = useState<string | null>(null);
 
   const [isLoading, setIsLoading] = useState(false);
@@ -228,12 +237,63 @@ export function AdminInsightsModal({
     }
   };
 
+  const handleLoadMoreLogs = async () => {
+    if (!searchSummary?.hasMore || !searchSummary.nextCursorId || isLoadingMoreLogs) {
+      return;
+    }
+    setIsLoadingMoreLogs(true);
+    setSearchErrorMsg(null);
+    try {
+      const nextPage = await fetchAdminSearchLogs({
+        afterDocId: searchSummary.nextCursorId,
+      });
+      setSearchSummary((prev) => {
+        if (!prev) return nextPage;
+        return summarizeSearchLogs(
+          [...prev.logs, ...nextPage.logs],
+          nextPage.hasMore,
+          nextPage.nextCursorId,
+        );
+      });
+    } catch (err) {
+      setSearchErrorMsg(
+        err instanceof Error ? err.message : 'Unable to load older searches right now.',
+      );
+    } finally {
+      setIsLoadingMoreLogs(false);
+    }
+  };
+
   if (!isOpen) return null;
 
   const cacheHitRate =
     searchSummary && searchSummary.totalLogs > 0
       ? Math.round((searchSummary.cacheHits / searchSummary.totalLogs) * 100)
       : 0;
+
+  const trimmedActivitySearch = activitySearch.trim().toLowerCase();
+  const filteredSearchLogs = searchSummary
+    ? searchSummary.logs.filter((log) => {
+        if (audienceFilter === 'signed-in' && log.isGuest) return false;
+        if (audienceFilter === 'anonymous' && !log.isGuest) return false;
+        if (modeFilter !== 'all' && log.mode !== modeFilter) return false;
+        if (trimmedActivitySearch) {
+          const haystack = [
+            log.queryText,
+            log.city,
+            log.userName || '',
+            log.userEmail || '',
+            log.actorUid,
+            log.allergenSummary,
+            DIET_DEFINITIONS[log.diet].label,
+          ]
+            .join(' ')
+            .toLowerCase();
+          if (!haystack.includes(trimmedActivitySearch)) return false;
+        }
+        return true;
+      })
+    : [];
 
   const filteredFeedbackItems = feedbackSummary
     ? feedbackFilter === 'all'
@@ -251,7 +311,7 @@ export function AdminInsightsModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-white w-full max-w-4xl max-h-[88vh] rounded-2xl border border-[#DCE2DD] shadow-2xl flex flex-col overflow-hidden">
+      <div className="bg-white w-full max-w-5xl max-h-[88vh] rounded-2xl border border-[#DCE2DD] shadow-2xl flex flex-col overflow-hidden">
         {/* Header */}
         <div className="px-6 py-4 border-b border-[#E4E7E4] flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
@@ -663,7 +723,7 @@ export function AdminInsightsModal({
                   No searches recorded yet
                 </p>
                 <p className="text-xs text-[#55635B] mt-1 max-w-md mx-auto">
-                  Every search run by a guest or signed-in user from now on will be logged automatically here with query details, diet filter, and cache status.
+                  Every search run by an anonymous visitor or signed-in user will appear in this table with query details, diet filter, dish count, and cache status.
                 </p>
               </div>
             ) : (
@@ -676,7 +736,7 @@ export function AdminInsightsModal({
                     </p>
                     <div className="space-y-1 text-xs">
                       <div className="flex items-center justify-between">
-                        <span className="text-[#4A554E]">29-day Cache Hits</span>
+                        <span className="text-[#4A554E]">Cache Hits</span>
                         <span className="font-semibold text-[#14532D]">
                           {searchSummary.cacheHits} ({cacheHitRate}%)
                         </span>
@@ -688,7 +748,7 @@ export function AdminInsightsModal({
                         </span>
                       </div>
                       <div className="flex items-center justify-between pt-1 border-t border-[#E4E7E4]">
-                        <span className="text-[#4A554E]">Signed-In / Guests</span>
+                        <span className="text-[#4A554E]">Signed-In / Anonymous</span>
                         <span className="font-semibold text-[#141B17]">
                           {searchSummary.signedInSearches} / {searchSummary.guestSearches}
                         </span>
@@ -719,15 +779,32 @@ export function AdminInsightsModal({
 
                   <div className="bg-[#FAFBF9] border border-[#DCE2DD] rounded-xl p-3.5 space-y-2">
                     <p className="text-[11px] font-semibold uppercase tracking-wide text-[#55635B]">
-                      Top Cities &amp; Modes
+                      Menu Depth &amp; Top Cities
                     </p>
-                    {searchSummary.topCities.length === 0 ? (
-                      <p className="text-xs text-[#78857D]">
-                        No city data yet.
-                      </p>
-                    ) : (
-                      <div className="space-y-1 text-xs">
-                        {searchSummary.topCities.slice(0, 3).map((item) => (
+                    <div className="space-y-1 text-xs">
+                      <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#E4E7E4]">
+                        <span className="text-[#4A554E]">
+                          Hit {RESTAURANT_MENU_DISH_CAP}-Dish Cap
+                        </span>
+                        {searchSummary.menuAuditCount > 0 ? (
+                          <span className="font-semibold text-[#92400E]">
+                            {searchSummary.menuCapHits}/{searchSummary.menuAuditCount}
+                            {searchSummary.avgMenuDishes !== null
+                              ? ` · avg ${searchSummary.avgMenuDishes}`
+                              : ''}
+                          </span>
+                        ) : (
+                          <span className="text-[11px] text-[#78857D]">
+                            Starts on new menu searches
+                          </span>
+                        )}
+                      </div>
+                      {searchSummary.topCities.length === 0 ? (
+                        <p className="text-xs text-[#78857D]">
+                          No city data yet.
+                        </p>
+                      ) : (
+                        searchSummary.topCities.slice(0, 2).map((item) => (
                           <div
                             key={item.city}
                             className="flex items-center justify-between gap-2"
@@ -739,9 +816,9 @@ export function AdminInsightsModal({
                               {item.count}
                             </span>
                           </div>
-                        ))}
-                      </div>
-                    )}
+                        ))
+                      )}
+                    </div>
                     <div className="pt-1 border-t border-[#E4E7E4] flex flex-wrap items-center justify-between gap-1 text-[11px] text-[#55635B]">
                       <span>Dish: {searchSummary.modeCounts.food}</span>
                       <span>Menu: {searchSummary.modeCounts.restaurant}</span>
@@ -751,86 +828,258 @@ export function AdminInsightsModal({
                   </div>
                 </div>
 
-                {/* Recent Queries List */}
-                <div>
-                  <div className="flex items-center justify-between mb-2">
-                    <p className="text-xs font-semibold uppercase tracking-wide text-[#55635B]">
-                      Latest Searches (Up to 100)
-                    </p>
+                {/* Activity Table Filters */}
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
+                    <button
+                      type="button"
+                      onClick={() => setAudienceFilter('all')}
+                      className={`px-3 py-1.5 rounded-lg border font-semibold cursor-pointer transition-colors ${
+                        audienceFilter === 'all'
+                          ? 'bg-[#14532D] border-[#14532D] text-white'
+                          : 'bg-white border-[#D4DCD5] text-[#3C4A42] hover:border-[#14532D]'
+                      }`}
+                    >
+                      All Activity ({searchSummary.totalLogs})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAudienceFilter('signed-in')}
+                      className={`px-3 py-1.5 rounded-lg border font-semibold cursor-pointer transition-colors ${
+                        audienceFilter === 'signed-in'
+                          ? 'bg-[#14532D] border-[#14532D] text-white'
+                          : 'bg-white border-[#D4DCD5] text-[#3C4A42] hover:border-[#14532D]'
+                      }`}
+                    >
+                      Signed-In ({searchSummary.signedInSearches})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAudienceFilter('anonymous')}
+                      className={`px-3 py-1.5 rounded-lg border font-semibold cursor-pointer transition-colors ${
+                        audienceFilter === 'anonymous'
+                          ? 'bg-[#14532D] border-[#14532D] text-white'
+                          : 'bg-white border-[#D4DCD5] text-[#3C4A42] hover:border-[#14532D]'
+                      }`}
+                    >
+                      Anonymous ({searchSummary.guestSearches})
+                    </button>
                   </div>
-                  <ul className="divide-y divide-[#EDF0ED] border border-[#DCE2DD] rounded-xl overflow-hidden bg-white">
-                    {searchSummary.logs.map((log) => (
-                      <li
-                        key={log.id}
-                        className="p-3.5 flex flex-col sm:flex-row sm:items-start justify-between gap-2.5"
-                      >
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="px-2 py-0.5 rounded bg-[#F3F5F3] border border-[#DCE2DD] text-[11px] font-semibold text-[#3C4A42]">
-                              {MODE_LABELS[log.mode]}
-                            </span>
-                            <p className="text-sm font-semibold text-[#141B17] break-words">
-                              {log.queryText}
-                            </p>
-                            {log.city ? (
-                              <span className="inline-flex items-center gap-1 text-xs text-[#55635B]">
-                                <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
-                                <span className="truncate max-w-[200px]">{log.city}</span>
-                              </span>
-                            ) : null}
-                          </div>
 
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#55635B]">
-                            <span className="font-medium text-[#14532D]">
-                              {DIET_DEFINITIONS[log.diet].label}
-                              {log.dairyFree ? ' · Dairy-Free' : ''}
-                            </span>
-                            {log.allergenSummary ? (
-                              <span className="text-[#92400E]">
-                                Avoid: {log.allergenSummary}
-                              </span>
-                            ) : null}
-                          </div>
+                  <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                    <select
+                      aria-label="Filter by search mode"
+                      value={modeFilter}
+                      onChange={(e) =>
+                        setModeFilter(e.target.value as 'all' | SearchMode)
+                      }
+                      className="px-2.5 py-1.5 text-xs font-medium text-[#141B17] bg-white border border-[#D4DCD5] rounded-lg focus:outline-none focus:border-[#14532D]"
+                    >
+                      <option value="all">All Modes</option>
+                      <option value="city">Explore City</option>
+                      <option value="restaurant">Menu Details</option>
+                      <option value="food">Find Dish</option>
+                      <option value="scan">Scan Menu</option>
+                    </select>
 
-                          <div className="flex items-center gap-1.5 text-[11px] text-[#78857D]">
-                            <User className="w-3 h-3 shrink-0" aria-hidden="true" />
-                            {log.isGuest ? (
-                              <span>Guest visitor</span>
-                            ) : (
-                              <span className="truncate">
-                                {log.userName
-                                  ? `${log.userName} (${log.userEmail || 'Signed in'})`
-                                  : log.userEmail || 'Signed-in user'}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="flex sm:flex-col items-center sm:items-end justify-between gap-1.5 shrink-0">
-                          {log.source === 'firestore' ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F3F8F4] border border-[#B8D4BE] text-[11px] font-semibold text-[#14532D]">
-                              <Database className="w-3 h-3" aria-hidden="true" />
-                              29-day Cache
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#FAFBF9] border border-[#DCE2DD] text-[11px] font-semibold text-[#4A554E]">
-                              <Sparkles className="w-3 h-3" aria-hidden="true" />
-                              Live AI
-                            </span>
-                          )}
-                          <span className="text-[11px] text-[#78857D] tabular-nums whitespace-nowrap">
-                            {new Date(log.createdAtMs).toLocaleString([], {
-                              month: 'short',
-                              day: 'numeric',
-                              hour: 'numeric',
-                              minute: '2-digit',
-                            })}
-                          </span>
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
+                    <div className="relative flex-1 sm:w-56">
+                      <Search
+                        className="w-3.5 h-3.5 text-[#78857D] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="search"
+                        value={activitySearch}
+                        onChange={(e) => setActivitySearch(e.target.value)}
+                        placeholder="Filter query, city, or user…"
+                        aria-label="Filter activity table"
+                        className="w-full pl-8 pr-3 py-1.5 text-xs text-[#141B17] bg-white border border-[#D4DCD5] rounded-lg focus:outline-none focus:border-[#14532D]"
+                      />
+                    </div>
+                  </div>
                 </div>
+
+                {/* Structured Search Activity Table */}
+                {filteredSearchLogs.length === 0 ? (
+                  <p className="text-sm text-[#55635B] text-center py-8 bg-[#FAFBF9] border border-[#DCE2DD] rounded-xl">
+                    No search activity matches the selected filters.
+                  </p>
+                ) : (
+                  <div className="border border-[#DCE2DD] rounded-xl overflow-hidden bg-white">
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-[#F9FAF8] border-b border-[#E4E7E4] text-[11px] font-semibold uppercase tracking-wide text-[#55635B]">
+                            <th scope="col" className="py-2.5 px-3 whitespace-nowrap">
+                              User
+                            </th>
+                            <th scope="col" className="py-2.5 px-3 whitespace-nowrap">
+                              Mode
+                            </th>
+                            <th scope="col" className="py-2.5 px-3">
+                              Search &amp; Location
+                            </th>
+                            <th scope="col" className="py-2.5 px-3">
+                              Diet &amp; Exclusions
+                            </th>
+                            <th scope="col" className="py-2.5 px-3 whitespace-nowrap">
+                              Results
+                            </th>
+                            <th scope="col" className="py-2.5 px-3 whitespace-nowrap">
+                              Source
+                            </th>
+                            <th scope="col" className="py-2.5 px-3 whitespace-nowrap text-right">
+                              When
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#EDF0ED]">
+                          {filteredSearchLogs.map((log) => {
+                            const shortSession = log.actorUid
+                              ? `#${log.actorUid.slice(-5)}`
+                              : '';
+                            const hitDishCap =
+                              log.mode === 'restaurant' &&
+                              typeof log.resultCount === 'number' &&
+                              log.resultCount >= RESTAURANT_MENU_DISH_CAP;
+
+                            return (
+                              <tr
+                                key={log.id}
+                                className="hover:bg-[#FAFBF9] align-top transition-colors"
+                              >
+                                <td className="py-2.5 px-3 whitespace-nowrap">
+                                  {log.isGuest ? (
+                                    <div>
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F3F5F3] border border-[#DCE2DD] text-[11px] font-semibold text-[#3C4A42]">
+                                        <User className="w-3 h-3" aria-hidden="true" />
+                                        Anonymous
+                                      </span>
+                                      {shortSession ? (
+                                        <p className="text-[10px] font-mono text-[#78857D] mt-0.5">
+                                          Session {shortSession}
+                                        </p>
+                                      ) : null}
+                                    </div>
+                                  ) : (
+                                    <div className="max-w-[180px]">
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F3F8F4] border border-[#B8D4BE] text-[11px] font-semibold text-[#14532D]">
+                                        <User className="w-3 h-3" aria-hidden="true" />
+                                        Signed-In
+                                      </span>
+                                      <p className="font-medium text-[#141B17] truncate mt-0.5">
+                                        {log.userName || log.userEmail || 'Signed-in user'}
+                                      </p>
+                                      {log.userName && log.userEmail ? (
+                                        <p className="text-[10px] text-[#55635B] truncate">
+                                          {log.userEmail}
+                                        </p>
+                                      ) : null}
+                                    </div>
+                                  )}
+                                </td>
+
+                                <td className="py-2.5 px-3 whitespace-nowrap">
+                                  <span className="px-2 py-0.5 rounded bg-[#F3F5F3] border border-[#DCE2DD] text-[11px] font-semibold text-[#3C4A42]">
+                                    {MODE_LABELS[log.mode]}
+                                  </span>
+                                </td>
+
+                                <td className="py-2.5 px-3 min-w-[180px] max-w-[260px]">
+                                  <p className="font-semibold text-[#141B17] break-words">
+                                    {log.queryText}
+                                  </p>
+                                  {log.city ? (
+                                    <p className="inline-flex items-center gap-1 text-[11px] text-[#55635B] mt-0.5">
+                                      <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                      <span className="break-words">{log.city}</span>
+                                    </p>
+                                  ) : null}
+                                </td>
+
+                                <td className="py-2.5 px-3 min-w-[150px] max-w-[220px]">
+                                  <p className="font-medium text-[#14532D]">
+                                    {DIET_DEFINITIONS[log.diet].label}
+                                    {log.dairyFree ? ' · Dairy-Free' : ''}
+                                  </p>
+                                  {log.allergenSummary ? (
+                                    <p className="text-[11px] text-[#92400E] break-words mt-0.5">
+                                      Avoid: {log.allergenSummary}
+                                    </p>
+                                  ) : null}
+                                </td>
+
+                                <td className="py-2.5 px-3 whitespace-nowrap tabular-nums">
+                                  {typeof log.resultCount === 'number' ? (
+                                    log.mode === 'restaurant' || log.mode === 'scan' ? (
+                                      <span
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${
+                                          hitDishCap
+                                            ? 'bg-[#FFFBEB] border-[#FDE68A] text-[#92400E]'
+                                            : 'bg-[#FAFBF9] border-[#DCE2DD] text-[#141B17]'
+                                        }`}
+                                      >
+                                        {log.resultCount}{' '}
+                                        {log.resultCount === 1 ? 'dish' : 'dishes'}
+                                        {hitDishCap ? ' · Cap' : ''}
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center px-2 py-0.5 rounded bg-[#FAFBF9] border border-[#DCE2DD] text-[11px] font-semibold text-[#141B17]">
+                                        {log.resultCount}{' '}
+                                        {log.resultCount === 1 ? 'spot' : 'spots'}
+                                      </span>
+                                    )
+                                  ) : (
+                                    <span className="text-[#78857D]">—</span>
+                                  )}
+                                </td>
+
+                                <td className="py-2.5 px-3 whitespace-nowrap">
+                                  {log.source === 'firestore' ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F3F8F4] border border-[#B8D4BE] text-[11px] font-semibold text-[#14532D]">
+                                      <Database className="w-3 h-3" aria-hidden="true" />
+                                      Cache
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#FAFBF9] border border-[#DCE2DD] text-[11px] font-semibold text-[#4A554E]">
+                                      <Sparkles className="w-3 h-3" aria-hidden="true" />
+                                      Live AI
+                                    </span>
+                                  )}
+                                </td>
+
+                                <td className="py-2.5 px-3 whitespace-nowrap text-right text-[11px] text-[#55635B] tabular-nums">
+                                  {new Date(log.createdAtMs).toLocaleString([], {
+                                    month: 'short',
+                                    day: 'numeric',
+                                    hour: 'numeric',
+                                    minute: '2-digit',
+                                  })}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <div className="px-3.5 py-2.5 bg-[#F9FAF8] border-t border-[#E4E7E4] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#55635B] tabular-nums">
+                      <span>
+                        Showing {filteredSearchLogs.length} of {searchSummary.totalLogs} loaded searches
+                      </span>
+                      {searchSummary.hasMore ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleLoadMoreLogs()}
+                          disabled={isLoadingMoreLogs}
+                          className="px-3 py-1 font-semibold text-[#14532D] bg-white border border-[#B8D4BE] hover:bg-[#F3F8F4] rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          {isLoadingMoreLogs ? 'Loading…' : 'Load older searches'}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                )}
               </div>
             )
           ) : null}

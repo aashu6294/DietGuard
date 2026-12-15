@@ -311,6 +311,7 @@ service cloud.firestore {
           'allergenCount',
           'allergenSummary',
           'source',
+          'resultCount',
           'createdAt'
         ]) &&
         isValidId(data.actorUid) &&
@@ -325,6 +326,7 @@ service cloud.firestore {
         data.allergenCount is int && data.allergenCount >= 0 && data.allergenCount <= 20 &&
         data.allergenSummary is string && data.allergenSummary.size() <= 200 &&
         data.source in ['live', 'firestore'] &&
+        isValidOptionalIntRange(data, 'resultCount', 0, 100) &&
         data.createdAt is timestamp;
     }
 

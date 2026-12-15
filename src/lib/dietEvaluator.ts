@@ -165,11 +165,21 @@ export function buildCandidateMenuIds(
     }
   };
 
+  const normalizedName = restaurantName
+    .trim()
+    .replace(/&/g, ' and ')
+    .replace(/^the\s+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
   if (placeId?.trim()) {
     add(buildMenuCacheId(restaurantName, undefined, placeId));
   }
   if (cityOrAddress?.trim()) {
     add(buildMenuCacheId(restaurantName, cityOrAddress));
+    if (normalizedName && normalizedName.toLowerCase() !== restaurantName.trim().toLowerCase()) {
+      add(buildMenuCacheId(normalizedName, cityOrAddress));
+    }
     // Also check raw slug of cityOrAddress in case user entered "Edison, NJ" vs full street address
     const rawAreaSlug = slugPart(cityOrAddress, 42);
     const nameSlug = slugPart(restaurantName, 64);
@@ -178,6 +188,9 @@ export function buildCandidateMenuIds(
     }
   }
   add(buildMenuCacheId(restaurantName));
+  if (normalizedName && normalizedName.toLowerCase() !== restaurantName.trim().toLowerCase()) {
+    add(buildMenuCacheId(normalizedName));
+  }
   return candidates;
 }
 
@@ -258,13 +271,17 @@ export function normalizeTaggedDishes(rawDishes: unknown): TaggedMenuDish[] {
     .slice(0, 80)
     .map((d) => {
       const contains = createEmptyContainsFlags();
-      const rawContains =
-        d.contains && typeof d.contains === 'object'
-          ? (d.contains as Record<string, unknown>)
-          : {};
-
-      for (const key of INGREDIENT_FLAG_KEYS) {
-        contains[key] = Boolean(rawContains[key]);
+      if (Array.isArray(d.contains)) {
+        for (const entry of d.contains) {
+          if (typeof entry === 'string' && validFlagSet.has(entry)) {
+            contains[entry as IngredientFlagKey] = true;
+          }
+        }
+      } else if (d.contains && typeof d.contains === 'object') {
+        const rawContains = d.contains as Record<string, unknown>;
+        for (const key of INGREDIENT_FLAG_KEYS) {
+          contains[key] = Boolean(rawContains[key]);
+        }
       }
 
       const modifiableFlags: IngredientFlagKey[] = Array.isArray(d.modifiableFlags)

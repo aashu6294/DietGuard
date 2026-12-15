@@ -85,9 +85,11 @@ import {
   type AreaContext,
   type CachedRestaurantMenu,
   type CityExploreResponse,
+  type CityRestaurantRank,
   type DietaryProfile,
   type FeedbackContextPayload,
   type FeedbackEntryPoint,
+  type FoodMatchRestaurant,
   type FoodSearchResponse,
   type GroundingLink,
   type LatLngPoint,
@@ -97,6 +99,7 @@ import {
   type SavedRestaurant,
   type SearchMode,
   type SelectedBranch,
+  type TaggedMenuDish,
 } from './types';
 
 type AnySearchResult =
@@ -186,6 +189,129 @@ function safeParseJson<T>(rawText: string): T | null {
   }
 }
 
+async function fetchSearchStreamResilient<TResult extends AnySearchResult>(
+  endpoint: string,
+  bodyPayload: Record<string, unknown>,
+  initialSession: { user: User | null; token: string },
+  onEvent: (event: string, data: Record<string, unknown>) => void,
+): Promise<TResult> {
+  let activeToken = initialSession.token;
+  let refreshedAuth = false;
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let receivedAnyEvent = false;
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          'X-DietGuard-Client': 'web-v1',
+          Authorization: `Bearer ${activeToken}`,
+        },
+        body: JSON.stringify({ ...bodyPayload, stream: true }),
+      });
+
+      if (response.status === 401 && !refreshedAuth && initialSession.user) {
+        refreshedAuth = true;
+        activeToken = await initialSession.user.getIdToken(true);
+        attempt -= 1;
+        continue;
+      }
+
+      if (
+        attempt === 0 &&
+        (response.status === 502 || response.status === 503 || response.status === 504)
+      ) {
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
+
+      const contentType = response.headers.get('content-type') || '';
+      if (!response.ok || !contentType.includes('text/event-stream') || !response.body) {
+        const rawText = await response.text();
+        const parsed = safeParseJson<TResult & { error?: string }>(rawText);
+        if (!response.ok || !parsed) {
+          throw new Error(
+            parsed?.error || 'Search request could not be completed. Please try again.',
+          );
+        }
+        return parsed;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let finalPayload: TResult | null = null;
+
+      const processBlock = (block: string) => {
+        const lines = block.split('\n');
+        let eventName = 'message';
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trim());
+          }
+        }
+        if (dataLines.length === 0) return;
+        const parsedData = safeParseJson<Record<string, unknown>>(dataLines.join('\n'));
+        if (!parsedData) return;
+
+        receivedAnyEvent = true;
+        if (eventName === 'error') {
+          throw new Error(
+            typeof parsedData.error === 'string' && parsedData.error.trim()
+              ? parsedData.error
+              : 'Search request could not be completed. Please try again.',
+          );
+        }
+        if (eventName === 'done' && parsedData.payload) {
+          finalPayload = parsedData.payload as TResult;
+          return;
+        }
+        onEvent(eventName, parsedData);
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+        let boundary = buffer.indexOf('\n\n');
+        while (boundary !== -1) {
+          const block = buffer.slice(0, boundary).trim();
+          buffer = buffer.slice(boundary + 2);
+          if (block) {
+            processBlock(block);
+          }
+          boundary = buffer.indexOf('\n\n');
+        }
+      }
+
+      const tail = (buffer + decoder.decode()).replace(/\r\n/g, '\n').trim();
+      if (tail) {
+        processBlock(tail);
+      }
+
+      if (!finalPayload) {
+        throw new Error('Search stream ended before completing. Please try again.');
+      }
+      return finalPayload;
+    } catch (err) {
+      lastError = err;
+      if (attempt === 0 && !receivedAnyEvent && isTransientNetworkError(err)) {
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastError;
+}
+
 export default function App() {
   const [profile, setProfile] = useState<DietaryProfile>(() => {
     const savedPrefs = loadLocalAllergenPrefs();
@@ -221,6 +347,7 @@ export default function App() {
 
   const [isLocating, setIsLocating] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const [isStreamingResult, setIsStreamingResult] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [dietSelectionError, setDietSelectionError] = useState(false);
   const [result, setResult] = useState<AnySearchResult | null>(null);
@@ -568,6 +695,7 @@ export default function App() {
         cityVal?: string;
         cuisineVal?: string;
         branch?: SelectedBranch | null;
+        knownMapsUrl?: string;
         forceRefresh?: boolean;
         skipSafetyCheck?: boolean;
       },
@@ -639,11 +767,19 @@ export default function App() {
       }
 
       setIsLoading(true);
+      setIsStreamingResult(false);
+      setResult(null);
       setErrorMsg(null);
       setPendingScanConfirm(null);
       setScanSaveFeedback(null);
 
       try {
+        // Option 3: Prepare Firebase auth token in parallel with Firestore cache lookup
+        const authSessionPromise = ensureAnonymousSession().then(async (user) => ({
+          user,
+          token: user ? await user.getIdToken().catch(() => null) : null,
+        }));
+
         const foodCacheId =
           modeToRun === 'food'
             ? buildFoodSearchCacheId(targetFood, targetCity, activeProfile)
@@ -688,6 +824,7 @@ export default function App() {
                 allergens: activeProfile.allergens,
                 customAllergens: activeProfile.customAllergens,
                 source: 'firestore',
+                resultCount: cachedMenu.dishes.length,
               });
               setIsLoading(false);
               return;
@@ -709,6 +846,7 @@ export default function App() {
                 allergens: activeProfile.allergens,
                 customAllergens: activeProfile.customAllergens,
                 source: 'firestore',
+                resultCount: cachedFood.restaurants.length,
               });
               setIsLoading(false);
               return;
@@ -732,6 +870,7 @@ export default function App() {
                 allergens: activeProfile.allergens,
                 customAllergens: activeProfile.customAllergens,
                 source: 'firestore',
+                resultCount: cachedCity.restaurants.length,
               });
               setIsLoading(false);
               return;
@@ -761,6 +900,7 @@ export default function App() {
                   city: targetCity || undefined,
                   latLng: effectiveLatLng,
                   selectedBranch: activeBranch ?? undefined,
+                  knownMapsUrl: overrides?.knownMapsUrl,
                   profile: activeProfile,
                   forceRefresh: Boolean(overrides?.forceRefresh),
                 }
@@ -772,37 +912,124 @@ export default function App() {
                   forceRefresh: Boolean(overrides?.forceRefresh),
                 };
 
-        const sessionUser = await ensureAnonymousSession();
-        let idToken = sessionUser ? await sessionUser.getIdToken() : null;
+        const { user: sessionUser, token: idToken } = await authSessionPromise;
         if (!idToken) {
           throw new Error(
             'Unable to verify your session right now. Please refresh the page and try again.',
           );
         }
 
-        const sendSearchRequest = (token: string) =>
-          fetchJsonResilient(endpoint, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-DietGuard-Client': 'web-v1',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify(body),
-          });
+        let streamedFoodSummary = '';
+        let streamedFoodItems: FoodMatchRestaurant[] = [];
+        let streamedCitySummary = '';
+        let streamedCityItems: CityRestaurantRank[] = [];
+        let streamedMenu: CachedRestaurantMenu = {
+          menuId: buildMenuCacheId(
+            targetRestaurant,
+            targetCity || activeBranch?.formattedAddress,
+            activeBranch?.placeId,
+          ),
+          restaurantName: targetRestaurant,
+          address: activeBranch?.formattedAddress || targetCity || 'Checking branch address...',
+          cuisine: 'Restaurant',
+          overview: '',
+          placeId: activeBranch?.placeId,
+          dishes: [],
+          expiresAtMs: Date.now() + 29 * 24 * 60 * 60 * 1000,
+        };
 
-        let { response, rawText } = await sendSearchRequest(idToken);
-        if (response.status === 401 && sessionUser) {
-          idToken = await sessionUser.getIdToken(true);
-          ({ response, rawText } = await sendSearchRequest(idToken));
-        }
+        const data = await fetchSearchStreamResilient<AnySearchResult>(
+          endpoint,
+          body,
+          { user: sessionUser, token: idToken },
+          (eventName, eventData) => {
+            if (modeToRun === 'food') {
+              if (eventName === 'meta' && typeof eventData.summary === 'string') {
+                streamedFoodSummary = eventData.summary;
+                setIsStreamingResult(true);
+                setResult({
+                  mode: 'food',
+                  foodItem: targetFood,
+                  city: targetCity,
+                  summary: streamedFoodSummary,
+                  restaurants: [...streamedFoodItems],
+                  groundingLinks: [],
+                });
+              } else if (eventName === 'item' && eventData.restaurant) {
+                streamedFoodItems = [
+                  ...streamedFoodItems,
+                  eventData.restaurant as FoodMatchRestaurant,
+                ];
+                setIsStreamingResult(true);
+                setResult({
+                  mode: 'food',
+                  foodItem: targetFood,
+                  city: targetCity,
+                  summary: streamedFoodSummary,
+                  restaurants: streamedFoodItems,
+                  groundingLinks: [],
+                });
+              }
+            } else if (modeToRun === 'city') {
+              if (eventName === 'meta' && typeof eventData.summary === 'string') {
+                streamedCitySummary = eventData.summary;
+                setIsStreamingResult(true);
+                setResult({
+                  mode: 'city',
+                  city: targetCity,
+                  cuisine: targetCuisine || undefined,
+                  summary: streamedCitySummary,
+                  restaurants: [...streamedCityItems],
+                  groundingLinks: [],
+                });
+              } else if (eventName === 'item' && eventData.restaurant) {
+                streamedCityItems = [
+                  ...streamedCityItems,
+                  eventData.restaurant as CityRestaurantRank,
+                ];
+                setIsStreamingResult(true);
+                setResult({
+                  mode: 'city',
+                  city: targetCity,
+                  cuisine: targetCuisine || undefined,
+                  summary: streamedCitySummary,
+                  restaurants: streamedCityItems,
+                  groundingLinks: [],
+                });
+              }
+            } else if (modeToRun === 'restaurant') {
+              if (eventName === 'meta' && eventData.restaurant) {
+                const metaRest = eventData.restaurant as {
+                  name?: string;
+                  address?: string;
+                  cuisine?: string;
+                  overview?: string;
+                  mapsUrl?: string;
+                };
+                streamedMenu = {
+                  ...streamedMenu,
+                  restaurantName: metaRest.name || streamedMenu.restaurantName,
+                  address: metaRest.address || streamedMenu.address,
+                  cuisine: metaRest.cuisine || streamedMenu.cuisine,
+                  overview: metaRest.overview || streamedMenu.overview,
+                  mapsUrl: metaRest.mapsUrl || streamedMenu.mapsUrl,
+                };
+                setIsStreamingResult(true);
+                setResult(evaluateTaggedMenu(streamedMenu, activeProfile, [], 'live'));
+              } else if (eventName === 'item' && Array.isArray(eventData.dishes)) {
+                const incoming = eventData.dishes as TaggedMenuDish[];
+                streamedMenu = {
+                  ...streamedMenu,
+                  dishes: [...streamedMenu.dishes, ...incoming],
+                };
+                setIsStreamingResult(true);
+                setResult(evaluateTaggedMenu(streamedMenu, activeProfile, [], 'live'));
+              }
+            }
+          },
+        );
 
-        const data = safeParseJson<AnySearchResult & { error?: string }>(rawText);
-        if (!response.ok || !data) {
-          throw new Error(
-            data?.error || 'Search request could not be completed. Please try again.',
-          );
-        }
+        setIsStreamingResult(false);
 
         if (data.mode === 'restaurant' && data.taggedMenu) {
           const aliasIds = buildCandidateMenuIds(
@@ -879,6 +1106,14 @@ export default function App() {
             ? targetCity || (data.mode === 'restaurant' ? data.restaurant.address : '')
             : targetCity;
 
+        const loggedResultCount =
+          data.mode === 'restaurant'
+            ? data.taggedMenu?.dishes.length ??
+              data.readyToOrder.length +
+                data.orderWithTweaks.length +
+                data.doNotOrder.length
+            : data.restaurants.length;
+
         void logSearchActivity({
           mode: modeToRun,
           queryText: loggedQueryText,
@@ -888,8 +1123,10 @@ export default function App() {
           allergens: activeProfile.allergens,
           customAllergens: activeProfile.customAllergens,
           source: 'live',
+          resultCount: loggedResultCount,
         });
       } catch (err) {
+        setIsStreamingResult(false);
         setErrorMsg(
           formatSearchErrorMessage(
             err,
@@ -897,6 +1134,7 @@ export default function App() {
           ),
         );
       } finally {
+        setIsStreamingResult(false);
         setIsLoading(false);
       }
     },
@@ -955,6 +1193,7 @@ export default function App() {
         allergens: activeProfile.allergens,
         customAllergens: activeProfile.customAllergens,
         source: 'firestore',
+        resultCount: cachedMenu.dishes.length,
       });
     },
     [profile, restaurantName, manualAreaCity, city],
@@ -1080,6 +1319,11 @@ export default function App() {
           allergens: activeProfile.allergens,
           customAllergens: activeProfile.customAllergens,
           source: 'live',
+          resultCount:
+            scanResult.taggedMenu?.dishes.length ??
+            scanResult.readyToOrder.length +
+              scanResult.orderWithTweaks.length +
+              scanResult.doNotOrder.length,
         });
       } catch (err) {
         setErrorMsg(
@@ -1328,16 +1572,34 @@ export default function App() {
     }
   };
 
-  const handleInspectRestaurant = (name: string, targetCity: string) => {
+  const handleInspectRestaurant = (
+    name: string,
+    targetCity: string,
+    address?: string,
+    mapsUrl?: string,
+  ) => {
+    const cleanAddress = (address || '').trim();
+    const placeIdMatch = mapsUrl?.match(/[?&]place_id=([^&]+)/i) ||
+      mapsUrl?.match(/place_id:([^&]+)/i);
+    const extractedPlaceId = placeIdMatch ? decodeURIComponent(placeIdMatch[1]) : '';
+    const knownBranch: SelectedBranch | null = cleanAddress
+      ? {
+          placeId: extractedPlaceId,
+          name,
+          formattedAddress: cleanAddress,
+        }
+      : null;
+
     setActiveMode('restaurant');
-    setSelectedBranch(null);
+    setSelectedBranch(knownBranch);
     setRestaurantName(name);
     setManualAreaCity(targetCity);
     window.scrollTo({ top: 0, behavior: 'smooth' });
     void runSearch('restaurant', {
       restaurant: name,
       cityVal: targetCity,
-      branch: null,
+      branch: knownBranch,
+      knownMapsUrl: mapsUrl,
     });
   };
 
@@ -1764,7 +2026,7 @@ export default function App() {
         ) : null}
 
         {/* Loading Skeleton */}
-        {isLoading ? (
+        {isLoading && !isStreamingResult ? (
           <div aria-live="polite" className="space-y-4">
             <div className="bg-white border border-[#DCE2DD] rounded-xl p-6 space-y-3 animate-pulse">
               <div className="h-5 w-64 bg-[#E6EBE7] rounded" />
@@ -1837,8 +2099,8 @@ export default function App() {
           />
         ) : null}
 
-        {/* Grounded Results */}
-        {!isLoading && result ? (
+        {/* Grounded Results (including progressive streaming while loading) */}
+        {(!isLoading || isStreamingResult) && result ? (
           <ResultViews
             result={result}
             savedDishIds={savedDishIds}
@@ -1856,6 +2118,7 @@ export default function App() {
             savedRestaurantIds={savedRestaurantIds}
             onToggleSaveRestaurant={handleToggleSaveRestaurant}
             onOpenFeedback={() => handleOpenFeedback('results')}
+            isStreaming={isStreamingResult}
           />
         ) : null}
           </>
